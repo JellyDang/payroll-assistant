@@ -19,6 +19,7 @@ Section
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortcut "$DESKTOP\薪酬助手.lnk" "$INSTDIR\pythonw.exe" '"$INSTDIR\app.py"' "$INSTDIR\logo.ico"
   CreateShortcut "$SMPROGRAMS\薪酬助手.lnk" "$INSTDIR\pythonw.exe" '"$INSTDIR\app.py"' "$INSTDIR\logo.ico"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PayrollAssistant" "DisplayVersion" "${APPVERSION}"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PayrollAssistant" "DisplayName" "薪酬助手"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\PayrollAssistant" "UninstallString" '"$INSTDIR\Uninstall.exe"'
 SectionEnd

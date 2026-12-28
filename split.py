@@ -69,7 +69,6 @@ class Split(QWidget):
             "write": 5,
             "wcol": "B",
             "sep": "-",
-            "borders": True,
             "policy": "跳过",
             "pattern": wb.DEFAULT_PATTERN,
             "employee": "B",
@@ -282,8 +281,6 @@ class Split(QWidget):
         fields["last"].setPlaceholderText("自动")
         fields["policy"] = combo(["跳过", "覆盖", "自动重命名"])
         fields["policy"].setCurrentText(opt["policy"])
-        border = QCheckBox("添加数据边框")
-        border.setChecked(opt["borders"])
         f = fields
         panel = form(
             [
@@ -318,7 +315,7 @@ class Split(QWidget):
                         True,
                     ),
                 ),
-                ("同名文件", box((f["policy"], 1), border)),
+                ("同名文件", f["policy"]),
             ]
         )
         if dialog(self, "高级设置", panel, width=600, validate=validate):
@@ -334,7 +331,6 @@ class Split(QWidget):
                     if k in ("first", "last", "wcol", *pay_fields)
                     else v
                 )
-            opt["borders"] = border.isChecked()
             self.invalidate()
 
     def toggle(self):

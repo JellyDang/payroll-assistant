@@ -4,7 +4,6 @@ import os
 import re
 import tempfile
 from collections import defaultdict
-from copy import copy
 from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
@@ -12,9 +11,10 @@ from pathlib import Path
 
 import msoffcrypto
 from openpyxl import Workbook, load_workbook
-from openpyxl.styles import Border, Side
 from openpyxl.utils import column_index_from_string as col
 from openpyxl.utils import get_column_letter as letter
+
+import template_xml
 
 DEFAULT_PATTERN = "{年月}-销售组织薪酬-{组织名称}.xlsx"
 
@@ -79,9 +79,13 @@ def plain(blob, password="", *, template=False):
 def encode(book, password=""):
     buf = BytesIO()
     book.save(buf)
+    return encrypt(buf.getvalue(), password)
+
+
+def encrypt(data, password):
     if not password:
-        return buf.getvalue()
-    buf.seek(0)
+        return data
+    buf = BytesIO(data)
     out = BytesIO()
     msoffcrypto.OfficeFile(buf).encrypt(password, out)
     result = out.getvalue()
@@ -165,26 +169,8 @@ def read_groups(cfg, password, template_password):
         orgs.add(org.casefold())
         out.append(Group(org, parts, rows, name))
     # Validate the template before starting any output.
-    template(temp, cfg)
+    template_xml.validate(temp, cfg)
     return out, temp
-
-
-def template(raw, cfg):
-    wb = load_workbook(BytesIO(raw), keep_links=False)
-    ws = wb.worksheets[0]
-    for other in list(wb):
-        if other != ws:
-            wb.remove(other)
-    ws.sheet_state = "visible"
-    start = cfg["write"]
-    if any(r.max_row >= start for r in ws.merged_cells.ranges):
-        raise ValueError("写入区域含合并单元格，请检查模板及起始行。")
-    for row in ws.iter_rows(min_row=start):
-        for c in row:
-            c.value = None
-            c.comment = None
-            c.hyperlink = None
-    return wb, ws
 
 
 def write_group(group, raw, cfg, password):
@@ -203,21 +189,9 @@ def write_group(group, raw, cfg, password):
             while path.exists():
                 path = folder / f"{Path(group.name).stem} ({n}).xlsx"
                 n += 1
-    wb, ws = template(raw, cfg)
-    start = cfg["write"]
-    thin = Side(style="thin", color="000000")
-    border = Border(left=thin, right=thin, top=thin, bottom=thin)
-    for i, row in enumerate(group.rows, start):
-        for j, value in enumerate(row, col(cfg["wcol"])):
-            c = ws.cell(i, j)
-            if i > start and not c.has_style:
-                c._style = copy(ws.cell(start, j)._style)
-            c.value = value
-            if isinstance(value, str):
-                c.data_type = "s"
-            if cfg["borders"]:
-                c.border = border
-    result = encode(wb, password)
+    data = template_xml.render(raw, group.rows, cfg)
+    template_xml.verify(raw, data, cfg)
+    result = encrypt(data, password)
     with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmp:
         tmp_path = Path(tmp.name)
         tmp.write(result)

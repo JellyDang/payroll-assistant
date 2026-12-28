@@ -116,7 +116,10 @@ def test_first_sheets_and_template_password(qt, tmp_path, sample, monkeypatch):
     s.preview()
     assert len(prompts) == 3 and "错误" in prompts[-1]
     assert len(s.groups) == 4
-    book, sheet = wb.template(s.raw, sample | {"tsheet": "第二张"})
+    book = load_workbook(
+        BytesIO(wb.template_xml.render(s.raw, s.groups[0].rows, sample))
+    )
+    sheet = book.active
     assert book.sheetnames == ["Sheet"] and sheet["D3"].value == "中心"
     Path(sample["template"]).write_bytes(s.raw)
     s.preview(refresh=True)
@@ -138,7 +141,7 @@ def test_roundtrip(sample):
         and sh["B7"].value is None
         and sh["AH5"].value is None
     )
-    assert sh["V5"].border.left.style == "thin"
+    assert sh["V5"].border.left.style is None
 
 
 def test_groups(sample):
@@ -162,14 +165,30 @@ def test_template(sample):
         pytest.skip("external template")
     raw = original.read_bytes()
     path = wb.write_group(
-        wb.Group("test", (), [[1, 2, "示例中心", "示例部门"]], "check.xlsx"),
+        wb.Group(
+            "test", (), [[1, 2, "示例中心", "示例部门"] + [100] * 18], "check.xlsx"
+        ),
         raw,
         sample,
         "",
     )
     out = load_workbook(path).active
     assert out["D5"].value == "示例中心" and out["D3"].value == "中心"
-    assert out["I5"].number_format == load_workbook(original).active["I5"].number_format
+    from zipfile import ZipFile
+
+    with ZipFile(original) as src, ZipFile(path) as dst:
+        assert set(src.namelist()) == set(dst.namelist())
+        assert [
+            name for name in src.namelist() if src.read(name) != dst.read(name)
+        ] == ["xl/worksheets/sheet1.xml"]
+    template_sheet = load_workbook(original).active
+    assert out["I5"].number_format == template_sheet["I5"].number_format
+    for address, column in [("S5", "R"), ("V5", "V")]:
+        assert (
+            out[address].number_format
+            == template_sheet.column_dimensions[column].number_format
+        )
+        assert out[address].alignment.horizontal == "center"
 
 
 def test_match(tmp_path):
@@ -940,3 +959,66 @@ def test_pay_columns(qt, tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="T 列"):
         wb.metrics(rows, cfg)
     w.close()
+
+
+def test_preserve_detail_styles_and_remove_old_rows(sample):
+    from zipfile import ZipFile
+
+    from openpyxl.styles import Alignment, Border, Side
+
+    book = Workbook()
+    sheet = book.active
+    sheet.freeze_panes = "H1"
+    sheet["B1"] = "公共表头"
+    sheet.column_dimensions.group("R", "T", hidden=False)
+    sheet.column_dimensions["R"].number_format = "#,##0"
+    sheet.column_dimensions["R"].alignment = Alignment(horizontal="center")
+    sheet.column_dimensions["V"].number_format = "#,##0.00"
+    sheet.row_dimensions[5].height = 35
+    sheet["I5"].border = Border(bottom=Side(style="double"))
+    sheet["V6"].number_format = "0.000"
+    sheet["B7"] = "历史明细"
+    book.create_sheet("旧表")["B5"] = "旧表数据"
+    book.active = 1
+    raw = wb.encode(book)
+    rows = [[None] * 22 for _ in range(2)]
+    for i, row in enumerate(rows):
+        row[0] = i + 1
+        row[1] = "=1+1"
+        row[17] = 1250
+        row[20] = 1234.5
+    group = wb.Group("demo", (), rows, "style.xlsx")
+    path = wb.write_group(group, raw, sample, "demo")
+    wb.audit(path, group, sample, "demo")
+    data = wb.plain(Path(path).read_bytes(), "demo")
+    with ZipFile(BytesIO(data)) as z:
+        assert "xl/worksheets/sheet2.xml" not in z.namelist()
+        for name in z.namelist():
+            assert "旧表数据".encode() not in z.read(name)
+            assert "历史明细".encode() not in z.read(name)
+    out = load_workbook(BytesIO(data)).active
+    assert out.freeze_panes == "H1" and out["B1"].value == "公共表头"
+    assert out["C5"].data_type == "s"
+    assert (
+        out["S5"].number_format == "#,##0"
+        and out["S6"].alignment.horizontal == "center"
+    )
+    assert out["V5"].number_format == "#,##0.00" and out["V6"].number_format == "0.000"
+    assert out["I5"].border.bottom.style == "double"
+    assert out["B7"].value is None and out.row_dimensions[5].height == 35
+
+
+def test_template_format_verification(sample):
+    from zipfile import ZipFile
+
+    raw = Path(sample["template"]).read_bytes()
+    data = wb.template_xml.render(raw, [[1, 2, 3]], sample)
+    buf = BytesIO()
+    with ZipFile(BytesIO(data)) as original, ZipFile(buf, "w") as modified:
+        for name in original.namelist():
+            content = original.read(name)
+            if name == "xl/worksheets/sheet1.xml":
+                content = content.replace(b'r="B5"', b'r="B5" s="10"')
+            modified.writestr(name, content)
+    with pytest.raises(ValueError, match="B5"):
+        wb.template_xml.verify(raw, buf.getvalue(), sample)

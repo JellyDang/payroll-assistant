@@ -3,8 +3,8 @@ import sys
 import traceback
 from pathlib import Path
 
-from PySide6.QtCore import QLockFile, QSize, QStandardPaths, Qt, QTemporaryDir
-from PySide6.QtGui import QColor, QFont, QPalette
+from PySide6.QtCore import QLockFile, QSize, QStandardPaths, Qt, QTemporaryDir, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+import updates
 from mail import GRAPH, LOCAL, Store
 from mail_ui import Mail
 from split import Split
@@ -221,12 +222,26 @@ class Main(QMainWindow):
         )
         self.mode.currentTextChanged.connect(self.mode_changed)
         self.saved = label("", "note", True)
+        self.update_status = label("", "note", True)
+        self.update_button = btn("检查更新", self.check_updates)
+        self.release_link = btn(
+            "版本记录", lambda: QDesktopServices.openUrl(QUrl(updates.RELEASES)), "link"
+        )
         panel = stack(
             label("Outlook 账户", "heading"),
             box((self.connection, 1), self.sending),
             box(self.connect_button, btn("断开连接", self.disconnect), (self.saved, 1)),
             box(self.advanced, None),
             self.advanced_panel,
+            line(),
+            label("软件更新", "heading"),
+            box(
+                label(f"当前版本  v{updates.VERSION}"),
+                None,
+                self.release_link,
+                self.update_button,
+            ),
+            self.update_status,
             None,
             margins=(2, 12, 10, 15),
         )
@@ -236,6 +251,54 @@ class Main(QMainWindow):
             (page(panel, None, btn("保存设置", self.save_settings, "primary")), 1),
             margins=(10, 16, 14, 0),
         )
+
+    def check_updates(self):
+        self.update_status.clear()
+
+        def checked(release):
+            if not release:
+                self.update_status.setText("已是最新版本")
+                return
+            info = f"发现新版本 {release.tag}（{release.size / 1048576:.1f} MB）"
+            self.update_status.setText(info)
+            if not confirm(
+                self, info, release.notes or "从 GitHub 下载并校验安装包。", "下载更新"
+            ):
+                return
+            folder = (
+                Path(QStandardPaths.writableLocation(QStandardPaths.CacheLocation))
+                / "updates"
+            )
+
+            def downloaded(path):
+                if not path:
+                    self.update_status.setText("已取消下载")
+                    return
+                self.update_status.setText(f"校验通过，安装包已保存至 {path}")
+                tip = (
+                    "将薪酬助手拖入应用程序文件夹并替换旧版。"
+                    if path.suffix == ".dmg"
+                    else "按安装向导完成升级。"
+                )
+                if confirm(
+                    self,
+                    "打开安装包并退出薪酬助手？",
+                    "请先保存正在编辑的内容。" + tip,
+                    "打开并退出",
+                ):
+                    if QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
+                        self.close()
+                    else:
+                        warn(self, f"请手动打开安装包：{path}")
+
+            self.work(
+                "正在下载更新",
+                lambda worker: updates.download(release, folder, worker),
+                downloaded,
+                100,
+            )
+
+        self.work("正在检查更新", lambda worker: updates.check(), checked)
 
     def mode_changed(self, mode):
         self.connection.setText("本地 Outlook" if mode == LOCAL else GRAPH)
@@ -354,6 +417,7 @@ class Main(QMainWindow):
 def setup():
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("薪酬助手")
+    app.setApplicationVersion(updates.VERSION)
     app.setStyle("Fusion")
     font = QFont("PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei UI")
     font.setPixelSize(15)

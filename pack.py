@@ -11,6 +11,7 @@ from pathlib import Path
 
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 from app import setup
+from updates import VERSION
 from widgets import logo_pixmap
 
 root = Path(__file__).resolve().parent
@@ -70,6 +71,8 @@ if sys.argv[1] == "win":
         "widgets.py",
         "split.py",
         "workbooks.py",
+        "template_xml.py",
+        "updates.py",
         "mail.py",
         "mac_outlook.py",
         "mail_ui.py",
@@ -90,7 +93,7 @@ if sys.argv[1] == "win":
                 f'{cmd} "$INSTDIR\\{path.relative_to(folder).as_posix().replace("/", chr(92))}"\n'
             )
     exe = os.environ.get("MAKENSIS", "makensis")
-    run(exe, "-V2", "-INPUTCHARSET", "UTF8", "installer.nsi")
+    run(exe, "-V2", f"-DAPPVERSION={VERSION}", "-INPUTCHARSET", "UTF8", "installer.nsi")
 elif sys.argv[1] == "mac":
     run("iconutil", "-c", "icns", images)
     run(
@@ -120,6 +123,8 @@ elif sys.argv[1] == "mac":
     bundle = dist / "薪酬助手.app"
     plist = bundle / "Contents/Info.plist"
     data = plistlib.loads(plist.read_bytes())
+    data["CFBundleShortVersionString"] = VERSION
+    data["CFBundleVersion"] = VERSION
     data["NSAppleEventsUsageDescription"] = (
         "检测本机 Outlook 邮箱账户，按您的操作创建草稿并确认发送。"
     )
