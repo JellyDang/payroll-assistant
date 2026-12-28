@@ -1,0 +1,439 @@
+import csv
+import sys
+import traceback
+from pathlib import Path
+
+from PySide6.QtCore import QLockFile, QSize, QStandardPaths, Qt, QTemporaryDir
+from PySide6.QtGui import QColor, QFont, QPalette
+from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QCheckBox,
+    QFileDialog,
+    QFrame,
+    QMainWindow,
+    QMessageBox,
+    QProgressDialog,
+    QStackedWidget,
+    QVBoxLayout,
+)
+
+from mail import GRAPH, LOCAL, Store
+from mail_ui import Mail
+from split import Split
+from widgets import (
+    BLUE,
+    CSS,
+    INK,
+    Worker,
+    box,
+    btn,
+    cell,
+    combo,
+    confirm,
+    edit,
+    form,
+    icon,
+    label,
+    line,
+    logo,
+    logo_pixmap,
+    page,
+    stack,
+    table,
+    warn,
+)
+
+
+class Main(QMainWindow):
+    def __init__(self, db):
+        super().__init__()
+        self.db = db
+        self.job = None
+        self.setWindowTitle("薪酬助手")
+        self.setMinimumSize(820, 560)
+        self.nav = QButtonGroup(self)
+        self.pages = QStackedWidget()
+        self.brand = label("薪酬助手", "brand")
+        self.mark = label("")
+        mark = logo_pixmap(80)
+        mark.setDevicePixelRatio(2)
+        self.mark.setPixmap(mark)
+        self.links = ["工资表拆分", "邮件发送", "执行记录", "系统设置"]
+        self.glyphs = ["table", "envelope", "clipboard-list", "cog"]
+        for i, title in enumerate(self.links):
+            b = btn(title, lambda n=i: self.show_page(n), "nav", tip=title)
+            b.setIconSize(QSize(19, 19))
+            b.setCheckable(True)
+            self.nav.addButton(b, i)
+        self.side = QFrame()
+        self.side.setObjectName("side")
+        nav = QVBoxLayout(self.side)
+        nav.setContentsMargins(10, 18, 10, 20)
+        nav.setSpacing(8)
+        nav.addWidget(box(self.mark, self.brand, None, margins=(4, 0, 0, 0)))
+        nav.addSpacing(17)
+        for i in range(3):
+            nav.addWidget(self.nav.button(i))
+        nav.addStretch()
+        nav.addWidget(self.nav.button(3))
+        self.split = Split(self)
+        self.mail = Mail(self)
+        for w in [self.split, self.mail, self.history_page(), self.settings_page()]:
+            self.pages.addWidget(w)
+        self.setCentralWidget(box(self.side, (self.pages, 1), gap=8))
+        self.show_page(0)
+        self.resize(*db.get("window", [1240, 800]))
+        size = QApplication.primaryScreen().availableGeometry()
+        if QApplication.platformName() != "offscreen":
+            self.resize(
+                min(size.width() - 20, self.width()),
+                min(size.height() - 40, self.height()),
+            )
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if hasattr(self, "side"):
+            compact = self.width() < 1100
+            self.side.setFixedWidth(68 if compact else 193)
+            self.brand.setVisible(not compact)
+            for i, name in enumerate(self.links):
+                self.nav.button(i).setText("" if compact else "  " + name)
+            if hasattr(self, "mail"):
+                g = self.mail.outbox
+                g.setColumnWidth(0, 44)
+                g.setColumnWidth(4, 90)
+                g.setColumnWidth(5, 120)
+                self.mail.preview_split.setSizes(
+                    [int(self.width() * 0.235), int(self.width() * 0.59)]
+                )
+
+    def show_page(self, i):
+        self.nav.button(i).setChecked(True)
+        self.pages.setCurrentIndex(i)
+        for j, g in enumerate(self.glyphs):
+            self.nav.button(j).setIcon(icon(g, BLUE if i == j else INK))
+        if i == 1:
+            self.mail.sync_output()
+        if i == 2:
+            self.refresh_history()
+        if i == 3:
+            self.load_settings()
+
+    def history_page(self):
+        self.logs = table(["执行时间", "任务", "明细", "结果"], [177, 128, 0, 180])
+        self.kind = combo(["全部任务", "工资表拆分", "创建草稿", "发送邮件"])
+        self.period = combo(["全部月份"])
+        self.kind.currentIndexChanged.connect(self.refresh_history)
+        self.period.currentIndexChanged.connect(self.refresh_history)
+        self.logfilter = edit(hint="搜索月份、组织、任务或结果")
+        self.logfilter.textChanged.connect(self.refresh_history)
+        return stack(
+            box(
+                label("执行记录", "title"),
+                None,
+                self.kind,
+                self.period,
+                self.logfilter,
+                btn("刷新", self.refresh_history),
+            ),
+            line(),
+            (self.logs, 1),
+            box(
+                label("显示最近 2000 条操作，悬停查看详情。", "note", True),
+                None,
+                btn("清空记录", self.clear_history),
+                btn("导出记录", self.export_history),
+            ),
+            margins=(10, 16, 18, 18),
+        )
+
+    def refresh_history(self):
+        records = self.db.records()
+        for value in sorted({r[0][:7] for r in records}, reverse=True):
+            if self.period.findText(value) < 0:
+                self.period.addItem(value)
+        self.hist = [
+            r
+            for r in records
+            if (not self.kind.currentIndex() or self.kind.currentText() in r[1])
+            and (
+                not self.period.currentIndex()
+                or r[0].startswith(self.period.currentText())
+            )
+            if self.logfilter.text().lower() in " ".join(r).lower()
+        ]
+        self.logs.setRowCount(len(self.hist))
+        for i, row in enumerate(self.hist):
+            for j, s in enumerate(row):
+                cell(self.logs, i, j, s)
+
+    def clear_history(self):
+        if confirm(self, "清空全部执行记录？", "保留草稿与发送状态。"):
+            with self.db.db() as db:
+                db.execute("DELETE FROM history")
+            self.refresh_history()
+
+    def export_history(self):
+        path = QFileDialog.getSaveFileName(
+            self, "导出记录", "执行记录.csv", "CSV (*.csv)"
+        )[0]
+        if path:
+            with open(path, "w", encoding="utf-8-sig", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(["执行时间", "任务", "明细", "结果"])
+                for row in self.hist:
+                    writer.writerow(
+                        [
+                            (
+                                "'" + v
+                                if v.lstrip().startswith(("=", "-", "@", "+"))
+                                else v
+                            )
+                            for v in row
+                        ]
+                    )
+
+    def settings_page(self):
+        self.mode = combo([LOCAL, GRAPH])
+        self.client = edit(hint="Microsoft Entra 应用程序（客户端）ID")
+        self.tenant = edit("common", "公共租户 common 或组织租户 ID")
+        self.sending = QCheckBox("允许发送邮件（仍需逐次确认）")
+        self.graph_fields = stack(
+            form([("客户端 ID", self.client), ("租户 ID", self.tenant)]),
+            label(
+                "使用桌面应用登录，重定向地址为 http://localhost。需要 User.Read、Mail.ReadWrite，开启发送时另需 Mail.Send。登录信息仅保留在本次会话。",
+                "note",
+                True,
+            ),
+        )
+        self.mode.currentTextChanged.connect(
+            lambda s: self.graph_fields.setVisible(s == GRAPH)
+        )
+        self.advanced = btn("高级设置  ▾", lambda: None, "link")
+        self.advanced.setCheckable(True)
+        self.advanced_panel = stack(form([("接入方式", self.mode)]), self.graph_fields)
+        self.advanced.toggled.connect(self.advanced_panel.setVisible)
+        self.advanced_panel.hide()
+        self.connection = label("", "note", True)
+        self.connect_button = btn(
+            "检测邮箱", lambda: self.save_settings(True), "primary"
+        )
+        self.mode.currentTextChanged.connect(self.mode_changed)
+        self.saved = label("", "note", True)
+        panel = stack(
+            label("Outlook 账户", "heading"),
+            box((self.connection, 1), self.sending),
+            box(self.connect_button, btn("断开连接", self.disconnect), (self.saved, 1)),
+            box(self.advanced, None),
+            self.advanced_panel,
+            None,
+            margins=(2, 12, 10, 15),
+        )
+        return stack(
+            label("系统设置", "title"),
+            line(),
+            (page(panel, None, btn("保存设置", self.save_settings, "primary")), 1),
+            margins=(10, 16, 14, 0),
+        )
+
+    def mode_changed(self, mode):
+        self.connection.setText("本地 Outlook" if mode == LOCAL else GRAPH)
+        self.connect_button.setText("检测邮箱" if mode == LOCAL else "保存并连接邮箱")
+
+    def load_settings(self):
+        self.advanced.setChecked(False)
+        self.mode_changed(self.mail.mode)
+        self.mode.setCurrentText(self.mail.mode)
+        self.graph_fields.setVisible(self.mail.mode == GRAPH)
+        self.client.setText(self.db.get("client", ""))
+        self.tenant.setText(self.db.get("tenant", "common"))
+        self.sending.setChecked(self.db.sending_enabled)
+        self.saved.setText(
+            self.mail.account.currentText() or self.mail.local_message or "未连接"
+        )
+
+    def disconnect(self):
+        self.mail.local_message = ""
+        self.mail.graphs.clear()
+        self.mail.classic = []
+        self.mail.refresh_accounts()
+        self.saved.setText("未连接")
+
+    def save_settings(self, login=False):
+        opts = {
+            "mode": self.mode.currentText(),
+            "client": self.client.text().strip(),
+            "tenant": self.tenant.text().strip() or "common",
+            "sending": self.sending.isChecked(),
+        }
+        if opts["mode"] == GRAPH and not opts["client"]:
+            return warn(self, "请在高级设置填写 Microsoft 客户端 ID。")
+        if self.mail.mode != opts["mode"] or (
+            opts["mode"] == GRAPH and any(self.db.get(k) != v for k, v in opts.items())
+        ):
+            self.mail.detected = False
+            self.disconnect()
+        self.mail.mode = opts["mode"]
+        self.mail.account_change()
+        for k, v in opts.items():
+            self.db.put(k, v)
+        self.saved.setText(
+            self.mail.account.currentText() or self.mail.local_message or "设置已保存"
+        )
+        if self.mail.tabs.currentIndex() == 2:
+            self.mail.tabs.setCurrentIndex(1)
+        if login:
+            if self.mail.mode == GRAPH:
+                self.show_page(1)
+            self.mail.login()
+
+    def work(self, title, fn, done, total=0):
+        if self.job:
+            raise ValueError("请等待当前任务结束")
+        job = Worker(fn)
+        self.job = job
+        progress = QProgressDialog(title, "停止", 0, total, self)
+        progress.setWindowTitle("薪酬助手")
+        progress.setWindowModality(Qt.ApplicationModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.setMinimumWidth(460)
+        if not total:
+            progress.setCancelButton(None)
+        progress.canceled.connect(job.requestInterruption)
+        self.centralWidget().setEnabled(False)
+
+        def update(n, text):
+            progress.setLabelText(f"{title}   {n + 1}/{total}\n{text}")
+            progress.setValue(n)
+
+        def finished():
+            progress.close()
+            progress.deleteLater()
+            self.centralWidget().setEnabled(True)
+            self.job = None
+            job.deleteLater()
+            if job.error:
+                warn(self, job.error)
+            else:
+                done(job.result)
+
+        job.progress.connect(update, Qt.QueuedConnection)
+        job.finished.connect(finished, Qt.QueuedConnection)
+        progress.show()
+        job.start()
+
+    def report(self, title, total, ok, failures):
+        m = QMessageBox(self)
+        m.setWindowTitle(title)
+        m.setTextFormat(Qt.PlainText)
+        m.setText(f"{title}    成功 {ok} / {total}")
+        if failures:
+            m.setInformativeText("\n".join(failures[:4]))
+            m.setDetailedText("\n".join(failures))
+        m.addButton("完成", QMessageBox.AcceptRole)
+        m.exec()
+
+    def persist(self):
+        self.db.put("window", [self.width(), self.height()])
+        self.db.put("split", self.split.cfg())
+        self.db.put("mail", self.mail.cfg())
+        if self.mail.account.currentText():
+            self.db.put("account", self.mail.account.currentText())
+
+    def closeEvent(self, e):
+        if self.job:
+            e.ignore()
+            return
+        self.persist()
+        e.accept()
+
+
+def setup():
+    app = QApplication.instance() or QApplication(sys.argv)
+    app.setApplicationName("薪酬助手")
+    app.setStyle("Fusion")
+    font = QFont("PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei UI")
+    font.setPixelSize(15)
+    app.setFont(font)
+    palette = QPalette()
+    for role, col in [
+        (QPalette.Window, "#ffffff"),
+        (QPalette.Base, "#ffffff"),
+        (QPalette.Text, INK),
+        (QPalette.Button, "#ffffff"),
+        (QPalette.ButtonText, INK),
+        (QPalette.WindowText, INK),
+        (QPalette.Highlight, BLUE),
+        (QPalette.HighlightedText, "#ffffff"),
+        (QPalette.PlaceholderText, "#8993a7"),
+    ]:
+        palette.setColor(role, QColor(col))
+    app.setPalette(palette)
+    app.icons = QTemporaryDir()
+    arrow = app.icons.filePath("arrow.png")
+    check = app.icons.filePath("check.png")
+    icon("chevron-down", "#47556e").pixmap(24, 24).save(arrow)
+    icon("check", "white").pixmap(26, 26).save(check)
+    app.setStyleSheet(
+        CSS
+        + f"""
+    QComboBox::down-arrow,QDateEdit::down-arrow,QDateTimeEdit::down-arrow {{image:url('{arrow}');height:11px;width:11px;}}
+    QCheckBox::indicator,QTableWidget::indicator {{width:15px;height:15px;border:1px solid #96a2b6;background:white;border-radius:3px;}}
+    QCheckBox::indicator:checked,QTableWidget::indicator:checked {{image:url('{check}');background:#1955fa;border-color:#1955fa;}}
+    """
+    )
+    app.setWindowIcon(logo())
+    return app
+
+
+def main():
+    app = setup()
+
+    def exception(typ, exc, tb):
+        if sys.stderr:
+            traceback.print_exception(typ, exc, tb)
+        warn(app.activeWindow(), str(exc) or typ.__name__)
+
+    sys.excepthook = exception
+    if "--smoke-test" in sys.argv:
+        import tempfile
+
+        import msal
+        from PySide6.QtCore import QTimer
+
+        from workbooks import Workbook, encode, plain
+
+        if sys.platform == "win32":
+            import importlib
+
+            for module in ("win32com.client", "pythoncom"):
+                importlib.import_module(module)
+        with tempfile.TemporaryDirectory() as td:
+            w = Main(Store(Path(td) / "smoke.sqlite"))
+            w.show()
+            for i in range(4):
+                w.show_page(i)
+                app.processEvents()
+            if not plain(encode(Workbook(), "demo"), "demo").startswith(b"PK"):
+                raise RuntimeError("Excel smoke test failed")
+            QTimer.singleShot(120, w.close)
+            app.exec()
+            print("PayrollAssistant smoke test passed", msal.__version__)
+        return
+    root = Path(QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation))
+    root.mkdir(exist_ok=True, parents=True, mode=0o700)
+    lock = QLockFile(str(root / "run.lock"))
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(100):
+        warn(None, "薪酬助手已在运行，请切换到已有窗口。")
+        return
+    w = Main(Store(root / "local.sqlite"))
+    w.show()
+    app.exec()
+
+
+if __name__ == "__main__":
+    main()
