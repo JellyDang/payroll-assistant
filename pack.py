@@ -70,6 +70,7 @@ if sys.argv[1] == "win":
         "app.py",
         "widgets.py",
         "split.py",
+        "rule_ui.py",
         "workbooks.py",
         "template_xml.py",
         "updates.py",

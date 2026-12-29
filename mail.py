@@ -16,7 +16,7 @@ from urllib.parse import quote
 
 import requests
 
-from workbooks import digest, filename, months
+from workbooks import digest
 
 GRAPH = "Microsoft Graph"
 COM = "本地 Outlook（经典版）"
@@ -38,8 +38,7 @@ def addresses(text, required=True):
     return items
 
 
-def match_files(rows, folder, month, pattern, *, batch_names=None):
-    base = Path(folder)
+def match_files(rows, outputs):
     counts = Counter(r[0].casefold() for r in rows)
     results = []
     for row in rows:
@@ -48,24 +47,18 @@ def match_files(rows, folder, month, pattern, *, batch_names=None):
         try:
             if not org:
                 raise ValueError("缺少组织")
-            if not folder or not base.is_dir():
-                raise ValueError("请选择附件目录")
-            if batch_names is not None:
-                # Only verified filenames from this split, including automatic renames.
-                name = batch_names.get(org)
-                if not name or Path(name).name != name:
-                    raise ValueError("本次未生成")
-            else:
-                name = filename(pattern, months(month) | {"组织名称": org})
-            file = (base / name).resolve()
+            record = outputs.get(org)
+            if not record:
+                raise ValueError("未匹配拆表结果")
+            file = Path(record["path"])
             if (
-                not file.is_file()
+                file.is_symlink()
+                or not file.is_file()
                 or file.suffix.lower() != ".xlsx"
-                or file.name.startswith("~$")
             ):
-                raise ValueError("未匹配附件")
-            if not file.stat().st_size:
-                raise ValueError("附件为空")
+                raise ValueError("附件不存在或已移动")
+            if not file.stat().st_size or digest(file.read_bytes()) != record["sha"]:
+                raise ValueError("附件已变化，请重新拆表")
             if set(addresses(to)) & set(addresses(cc, False)):
                 raise ValueError("收件人与抄送重复")
             if counts[org.casefold()] > 1:
@@ -376,6 +369,10 @@ class Store:
         with self.db() as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS config(k TEXT PRIMARY KEY,v TEXT);
+                CREATE TABLE IF NOT EXISTS split_results(
+                    month TEXT NOT NULL, org TEXT NOT NULL, path TEXT NOT NULL,
+                    sha TEXT NOT NULL, PRIMARY KEY(month, org)
+                );
                 CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY,at TEXT,kind TEXT,detail TEXT,status TEXT);
                 CREATE TABLE IF NOT EXISTS drafts(k TEXT PRIMARY KEY,mode TEXT,account TEXT,month TEXT,meta TEXT,ref TEXT,status TEXT,err TEXT);
             """)
@@ -406,6 +403,66 @@ class Store:
     def put(self, k, v):
         with self.db() as db:
             db.execute("REPLACE INTO config VALUES (?,?)", (k, json.dumps(v)))
+
+    def split_results(self, month):
+        self._import_legacy_results(month)
+        with self.db() as db:
+            return {
+                r["org"]: {"path": r["path"], "sha": r["sha"]}
+                for r in db.execute(
+                    "SELECT org,path,sha FROM split_results WHERE month=?", (month,)
+                )
+            }
+
+    def _import_legacy_results(self, month):
+        # Older releases stored only an output folder and a proof per file digest.
+        directory = self.get("output:" + month)
+        if not directory or self.get("results_migrated:" + month):
+            return
+        candidates = {}
+        try:
+            for path in Path(directory).iterdir():
+                if (
+                    path.suffix.lower() != ".xlsx"
+                    or path.name.startswith("~$")
+                    or path.is_symlink()
+                    or not path.is_file()
+                ):
+                    continue
+                sha = digest(path.read_bytes())
+                proof = self.get("audit:" + sha)
+                if proof and proof[1] == month:
+                    candidates.setdefault(proof[0], []).append(
+                        {"path": str(path.absolute()), "sha": sha}
+                    )
+        except OSError:
+            return
+        with self.db() as db:
+            db.executemany(
+                "INSERT OR IGNORE INTO split_results VALUES (?,?,?,?)",
+                [
+                    (month, org, files[0]["path"], files[0]["sha"])
+                    for org, files in candidates.items()
+                    if len(files) == 1
+                ],
+            )
+            db.execute(
+                "REPLACE INTO config VALUES (?,?)",
+                ("results_migrated:" + month, "true"),
+            )
+
+    def record_split(self, month, org, path, sha):
+        self._import_legacy_results(month)
+        with self.db() as db:
+            if path:
+                db.execute(
+                    "REPLACE INTO split_results VALUES (?,?,?,?)",
+                    (month, org, str(Path(path).absolute()), sha),
+                )
+            else:
+                db.execute(
+                    "DELETE FROM split_results WHERE month=? AND org=?", (month, org)
+                )
 
     def log(self, kind, detail, status):
         with self.db() as db:
@@ -522,9 +579,8 @@ def validate_text(subject, body):
         raise ValueError("标题或正文还有未替换变量")
 
 
-def preflight(db, items, month, cfg, password, mode, provider=None):
-    import workbooks
-
+def preflight(db, items, month, mode, provider=None):
+    outputs = db.split_results(month)
     errors = []
     orgs = set()
     hashes = set()
@@ -561,12 +617,8 @@ def preflight(db, items, month, cfg, password, mode, provider=None):
                 or blob.startswith(b"PK")
             ):
                 raise ValueError("需使用加密的 Excel 附件")
-            proof = db.get("audit:" + m["sha"])
-            if proof:
-                if proof != [org, month]:
-                    raise ValueError("组织或月份与拆表核对记录不符")
-            else:
-                workbooks.check_external(blob, m["file"], org, month, cfg, password)
+            if outputs.get(org) != {"path": m["file"], "sha": m["sha"]}:
+                raise ValueError("组织、月份或附件与当前拆表结果不符，请重新预览")
         except Exception as exc:  # noqa: BLE001 - collect all draft failures
             errors.append(f"{org}  {exc}")
     return errors

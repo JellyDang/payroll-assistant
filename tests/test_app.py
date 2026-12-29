@@ -201,9 +201,7 @@ def test_template(sample):
 def test_match(tmp_path):
     row = ["华北-北京", "a@example.com；b@example.com", "cc@example.com", ""]
     (tmp_path / "2025年2月-销售组织薪酬-华北-北京.xlsx").write_bytes(b"fake")
-    assert not mail.match_files([row], str(tmp_path), "2026年12月", wb.DEFAULT_PATTERN)[
-        0
-    ][0]
+    assert not mail.match_files([row], {})[0][0]
     assert mail.addresses(row[1]) == ["a@example.com", "b@example.com"]
     with pytest.raises(ValueError):
         mail.addresses("nan")
@@ -319,7 +317,7 @@ def test_ui(qt, tmp_path, sample, monkeypatch):
     m = w.mail
     s.restore(sample | {"method": 1, "keys": ["D", "AH"], "pattern": "{分管领导}.xlsx"})
     assert "keys" not in s.cfg() and "method" not in s.cfg()
-    assert s.cfg()["pattern"] == wb.DEFAULT_PATTERN
+    assert wb.active_rule(s.cfg())["cases"][0]["pattern"] == wb.DEFAULT_PATTERN
     s.pw.setText("demo")
     s.preview()
     wait()
@@ -353,6 +351,9 @@ def test_ui(qt, tmp_path, sample, monkeypatch):
         "核对通过",
     ]
     assert len(s.generated) == 4
+    assert {
+        org: r["path"] for org, r in w.db.split_results(s.date.text()).items()
+    } == s.generated
     expected = Path(sample["input"]).parent / s.date.date().toString("yyyyMM")
     assert all(Path(path).parent == expected for path in s.generated.values())
     provider = Fake()
@@ -499,15 +500,12 @@ def test_shared_attachment(tmp_path):
     file = tmp_path / "a.xlsx"
     file.write_bytes(b"test")
     rows = [[k, "a@example.com", "", str(file)] for k in ("北京", "天津")]
-    assert all(
-        not result[0]
-        for result in mail.match_files(rows, str(tmp_path), "2026年12月", "a.xlsx")
-    )
+    outputs = {
+        r[0]: {"path": str(file), "sha": wb.digest(file.read_bytes())} for r in rows
+    }
+    assert all(not result[0] for result in mail.match_files(rows, outputs))
     rows[1][0] = "北京"
-    assert all(
-        not result[0]
-        for result in mail.match_files(rows, str(tmp_path), "2026年12月", "a.xlsx")
-    )
+    assert all(not result[0] for result in mail.match_files(rows, outputs))
 
 
 def test_settings_saved_without_passwords(qt, tmp_path):
@@ -556,6 +554,8 @@ def test_month_only_picker(qt, tmp_path):
             window.mail.tabs.setCurrentIndex(tab)
             picker.setDate(QDate(2026, 12, 28))
             qt.processEvents()
+            if picker is window.mail.date:
+                assert picker.width() == window.split.date.width()
             changes = []
             picker.dateChanged.connect(changes.append)
             QTest.mouseClick(picker, Qt.LeftButton)
@@ -674,15 +674,17 @@ def test_audit_and_preflight(tmp_path, sample):
     m = mail.prepare([g.org, "a@example.invalid", "", ""], path, "工资", "正文", {})
 
     def check():
-        return mail.preflight(db, [m], sample["month"], sample, "demo", mail.LOCAL)
+        return mail.preflight(db, [m], sample["month"], mail.LOCAL)
 
+    assert check()
+    db.record_split(sample["month"], g.org, path, key)
     assert not check()
     m.org = "其他部门"
     assert "组织" in str(check())
     m.org = g.org
-    db.put("audit:" + key, [g.org, "2025年12月"])
+    db.record_split(sample["month"], g.org, path, "different")
     assert "月份" in str(check())
-    db.put("audit:" + key, [g.org, sample["month"]])
+    db.record_split(sample["month"], g.org, path, key)
     m.cc = m.to
     assert "重复" in str(check())
     m.cc = []
@@ -700,7 +702,7 @@ def test_audit_and_preflight(tmp_path, sample):
 
 def test_split_open_paths(qt, tmp_path, monkeypatch):
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QToolButton
+    from PySide6.QtWidgets import QPushButton, QToolButton
 
     import widgets
 
@@ -719,25 +721,26 @@ def test_split_open_paths(qt, tmp_path, monkeypatch):
     for field, name in [
         (s.src, "工资 表.xlsx"),
         (s.tmpl, "模板.XLSX"),
-        (s.dest, "输出目录"),
     ]:
+        w.show_page(4 if field is s.tmpl else 0)
         path = tmp_path / name
-        if field is s.dest:
-            path.mkdir()
-        else:
-            path.touch()
+        path.touch()
         field.setText(str(path))
         qt.processEvents()
         QTest.mouseDClick(field, Qt.LeftButton)
         button = field.findChild(QToolButton)
         QTest.mouseClick(button, Qt.LeftButton)
         assert opened[-2:] == [str(path.resolve())] * 2
-    assert len(opened) == 6 and not errors
+    w.show_page(0)
+    assert not s.dest.isVisible()
+    Path(s.dest.text()).mkdir()
+    next(b for b in s.findChildren(QPushButton) if b.text() == "打开输出目录").click()
+    assert len(opened) == 5 and opened[-1] == s.dest.text() and not errors
     s.dest.setText(s.src.text())
     s.dest.open_selected()
     s.src.setText(str(tmp_path / "missing.xlsx"))
     s.src.open_selected()
-    assert len(errors) == 2 and len(opened) == 6
+    assert len(errors) == 2 and len(opened) == 5
     w.close()
 
 
@@ -766,71 +769,70 @@ def test_month_destination(qt, tmp_path, sample):
     w.close()
 
 
-def test_mail_month_folder(qt, tmp_path):
+def test_mail_split_results(qt, tmp_path):
     from PySide6.QtCore import QDate
+    from PySide6.QtWidgets import QLabel
 
     db = mail.Store(tmp_path / "monthly-mail.db")
     w = app.Main(db)
-    s, m = w.split, w.mail
-    s.src.setText(str(tmp_path / "工资表.xlsx"))
-    s.date.setDate(QDate(2026, 12, 1))
-    m.rows = [["中心-部门", "demo@example.invalid", ""]]
-    for month, name in [("202612", "2026年12月"), ("202701", "2027年1月")]:
-        directory = tmp_path / month
-        directory.mkdir()
-        (directory / f"{name}-销售组织薪酬-中心-部门.xlsx").write_bytes(b"test")
-    w.show_page(1)
-    assert m.folder.text() == str(tmp_path / "202612")
-    old = m.matches[0][0]
-    assert old and old.parent == tmp_path / "202612"
-    m.use_split(s.cfg(), {"中心-部门": str(old)})
-    m.date.setDate(QDate(2027, 1, 1))
-    assert m.batch_names is None
-    assert m.folder.text() == str(tmp_path / "202701")
-    assert m.matches[0][0].parent == tmp_path / "202701"
-    m.date.setDate(QDate(2027, 2, 1))
-    assert not m.matches[0][0] and not (tmp_path / "202702").exists()
-    custom = tmp_path / "其他"
-    custom.mkdir()
-    db.put("output:2027年3月", str(custom))
-    m.date.setDate(QDate(2027, 3, 1))
-    assert m.folder.text() == str(custom)
-    m.date.setDate(QDate(2026, 12, 1))
-    s.dest.setText(str(custom))
-    w.show_page(1)
-    assert m.folder.text() == str(custom)
-    m.folder.setText(str(tmp_path))
-    w.show_page(0)
-    w.show_page(1)
-    assert m.folder.text() == str(tmp_path)
-    w.close()
-
-
-def test_filename_only(qt, tmp_path):
-    db = mail.Store(tmp_path / "match.db")
-    db.put(
-        "mail", {"rule": 2, "rows": [["北京", "hr@example.invalid", "", "old.xlsx"]]}
-    )
-    w = app.Main(db)
     m = w.mail
-    assert "rule" not in m.cfg() and m.pattern.isEnabled()
-    m.folder.setText(str(tmp_path))
-    (tmp_path / "北京.xlsx").write_bytes(b"old")
-    m.pattern.setText("通知-{组织名称}.xlsx")
-    assert not m.matches[0][0]
-    expected = tmp_path / "通知-北京.xlsx"
-    expected.write_bytes(b"new")
+    m.rows = [
+        ["中心-部门", "demo@example.invalid", ""],
+        ["东区", "east@example.com", ""],
+    ]
+    files = [
+        tmp_path / name for name in ("专项 (2).xlsx", "另一种格式.xlsx", "下月.xlsx")
+    ]
+    for path, month, org in zip(
+        files,
+        ["2026年12月", "2026年12月", "2027年1月"],
+        ["中心-部门", "东区", "中心-部门"],
+    ):
+        path.write_bytes(path.name.encode())
+        db.record_split(month, org, path, wb.digest(path.read_bytes()))
+    w.show_page(1)
+    assert not {"文件名规则", "匹配方式"} & {
+        f.text() for f in m.tabs.widget(0).findChildren(QLabel)
+    }
+    assert not {"pattern", "folder", "manual_folder"} & m.cfg().keys()
+    m.date.setDate(QDate(2026, 12, 1))
     m.match()
-    assert m.matches[0][0] == expected
-    renamed = tmp_path / "通知-北京 (2).xlsx"
-    renamed.write_bytes(b"verified")
-    cfg = w.split.cfg() | {"pattern": m.pattern.text(), "dest": str(tmp_path)}
-    m.use_split(cfg, {"北京": str(renamed)})
-    assert m.matches[0][0] == renamed
-    renamed.unlink()
-    m.match()
-    assert not m.matches[0][0]
+    assert [f for f, _ in m.matches] == files[:2]
+    m.date.setDate(QDate(2027, 1, 1))
+    assert [f for f, _ in m.matches] == [files[2], None]
+    m.date.setDate(QDate(2027, 2, 1))
+    assert not any(f for f, _ in m.matches)
+    m.date.setDate(QDate(2026, 12, 1))
     w.close()
+    w = app.Main(mail.Store(tmp_path / "monthly-mail.db"))
+    w.show_page(1)
+    assert [f for f, _ in w.mail.matches] == files[:2]
+    files[0].unlink()
+    files[1].write_bytes(b"replaced")
+    w.mail.match()
+    assert not any(f for f, _ in w.mail.matches)
+    w.close()
+
+
+def test_legacy_results(tmp_path):
+    db = mail.Store(tmp_path / "legacy.db")
+    month = "2026年12月"
+    db.put("output:" + month, str(tmp_path))
+    for name, org in [
+        ("未核对.xlsx", None),
+        ("自动重命名 (2).xlsx", "北京"),
+        ("版本1.xlsx", "上海"),
+        ("版本2.xlsx", "上海"),
+    ]:
+        path = tmp_path / name
+        path.write_bytes(name.encode())
+        if org:
+            db.put("audit:" + wb.digest(path.read_bytes()), [org, month])
+    outputs = db.split_results(month)
+    assert list(outputs) == ["北京"]
+    assert outputs["北京"]["path"] == str(tmp_path / "自动重命名 (2).xlsx")
+    db.record_split(month, "北京", None, None)
+    assert not db.split_results(month)
 
 
 def test_recipient_file_refresh(qt, tmp_path, monkeypatch):
@@ -844,20 +846,25 @@ def test_recipient_file_refresh(qt, tmp_path, monkeypatch):
     path = tmp_path / "配置.xlsx"
     rows = [["东区", "a@example.com", "cc@example.com"]]
     wb.export_contacts(path, rows)
-    m.folder.setText(str(tmp_path))
-    m.pattern.setText("{组织名称}.xlsx")
     (tmp_path / "东区.xlsx").write_bytes(b"fixture")
+    db.record_split(
+        m.date.text(), "东区", tmp_path / "东区.xlsx", wb.digest(b"fixture")
+    )
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(path), ""))
     buttons = {b.text(): b for b in m.tabs.widget(0).findChildren(QPushButton)}
     assert not {"导入 Excel", "导出", "新增"} & buttons.keys()
-    buttons["选择文件"].click()
+    assert "选择文件" not in buttons
+    w.show_page(4)
+    w.workspace_contacts.parentWidget().findChild(QPushButton).click()
+    w.show_page(1)
     assert m.rows == rows and m.contacts.item(0, 2).text() == "cc@example.com"
     assert m.matches[0][0] and not m.unmatched
     rows[0][1] = "b@example.com"
     wb.export_contacts(path, rows)
     buttons["刷新"].click()
     assert m.rows == rows and m.contacts.item(0, 1).text() == "b@example.com"
-    m.pattern.setText("配置.xlsx")
+    db.record_split(m.date.text(), "东区", path, wb.digest(path.read_bytes()))
+    m.match()
     assert not m.matches[0][0]
     w.close()
     w = app.Main(db)
@@ -889,7 +896,6 @@ def test_variable_button_anchor(qt, tmp_path, monkeypatch):
     for width, height in [(860, 600), (1024, 680), (1440, 900)]:
         w.resize(width, height)
         for tab, field, caption in [
-            (0, m.pattern, "插入变量 ﹀"),
             (1, m.subject, "插入变量 ﹀"),
             (1, m.body, "插入变量"),
         ]:
@@ -928,14 +934,28 @@ def test_only_center_department(sample, qt, tmp_path):
     for width in (860, 1024, 1440):
         w.resize(width, 750)
         qt.processEvents()
-        assert s.method.isVisible() and s.method.width() >= 160
+        assert s.method.isVisible() and s.method.width() == 516
+        assert s.advanced_button.isVisible()
+        assert (
+            s.advanced_button.geometry().center().y()
+            == s.method.geometry().center().y()
+        )
+        assert 0 < s.advanced_button.x() - s.method.geometry().right() <= 16
+        assert (
+            s.src.mapToGlobal(s.src.rect().bottomLeft()).y()
+            < s.method.mapToGlobal(s.method.rect().topLeft()).y()
+        )
+        assert (
+            s.method.mapToGlobal(s.method.rect().bottomLeft()).y()
+            < s.enc.mapToGlobal(s.enc.rect().topLeft()).y()
+        )
     groups, _ = wb.read_groups(s.cfg(), "demo", "")
     assert len(groups) == 4 and groups[0].org == "华北中心-北京销售部"
     w.close()
 
 
-def test_pay_columns(qt, tmp_path, monkeypatch):
-    from PySide6.QtWidgets import QLineEdit
+def test_pay_columns(qt, tmp_path):
+    from PySide6.QtWidgets import QLabel, QLineEdit, QPushButton
 
     w = app.Main(mail.Store(tmp_path / "db"))
     s = w.split
@@ -945,21 +965,28 @@ def test_pay_columns(qt, tmp_path, monkeypatch):
     summary = wb.metrics(rows, s.cfg())
     assert "S 合计 45.00" in summary and summary.count("V 合计 300.00") == 1
 
-    def configure(parent, title, panel, width, validate):
+    w.show()
+    for action, width in [("关闭", 860), ("关闭", 1024), ("保存", 1440)]:
+        w.resize(width, 640)
+        s.advanced_button.click()
+        qt.processEvents()
+        panel = s.pages.currentWidget()
+        assert panel.window() is w and not s.method.isVisible()
+        buttons = {btn.text(): btn for btn in panel.findChildren(QPushButton)}
+        assert "返回" not in buttons
         fields = {i.accessibleName(): i for i in panel.findChildren(QLineEdit)}
         a, b = fields["月绩效工资"], fields["月度工资"]
         assert (a.text(), b.text()) == ("S", "V")
         a.setText("XFE")
-        with pytest.raises(ValueError, match="月绩效工资"):
-            validate()
+        buttons["保存"].click()
+        assert s.pages.currentWidget() is panel
+        assert any("月绩效工资请填写" in x.text() for x in panel.findChildren(QLabel))
         a.setText("t")
         b.setText("U")
-        validate()
-        return True
-
-    monkeypatch.setattr(split, "dialog", configure)
-    s.advanced()
-    w.persist()
+        buttons[action].click()
+        assert s.method.isVisible() and s.pages.count() == 1
+        if action != "保存":
+            assert s.cfg()["performance_pay"] == "S"
     cfg = w.db.get("split", {})
     assert cfg["performance_pay"] == "T" and cfg["monthly_pay"] == "U"
     rows[0][18] = "错误"
@@ -1030,3 +1057,249 @@ def test_template_format_verification(sample):
             modified.writestr(name, content)
     with pytest.raises(ValueError, match="B5"):
         wb.template_xml.verify(raw, buf.getvalue(), sample, [[1, 2, 3]])
+
+
+def test_special_routing(sample):
+    rule = wb.default_rule(sample)
+    rule["cases"] = [
+        {
+            "when": "D",
+            "value": "华北中心",
+            "columns": ["D"],
+            "pattern": wb.DEFAULT_PATTERN,
+        },
+        {
+            "when": "E",
+            "value": "北京销售部",
+            "columns": ["E"],
+            "pattern": wb.DEFAULT_PATTERN,
+        },
+        {
+            "when": "D",
+            "value": "华南中心",
+            "columns": ["E"],
+            "pattern": "{年月}-专项-{E}.xlsx",
+        },
+    ]
+    cfg = sample | {"rules": [rule], "selected_rule": rule["name"]}
+    with pytest.raises(ValueError, match="第 8 行未匹配"):
+        wb.read_groups(cfg, "demo", "")
+    rule["cases"].append(
+        {
+            "when": "D",
+            "value": "华东中心",
+            "columns": ["D", "E"],
+            "pattern": wb.DEFAULT_PATTERN,
+        }
+    )
+    groups, raw = wb.read_groups(cfg, "demo", "")
+    assert [(g.branch, len(g.rows), g.overlaps) for g in groups] == [
+        (1, 3, 2),
+        (3, 1, 0),
+        (4, 1, 0),
+    ]
+    assert sorted(row[0] for g in groups for row in g.rows) == list(range(5, 10))
+    for g in groups:
+        path = Path(wb.write_group(g, raw, cfg, "demo"))
+        assert path.name == sample["month"] + (
+            "-专项-广东销售部.xlsx" if g.branch == 3 else f"-销售组织薪酬-{g.org}.xlsx"
+        )
+        wb.audit(path, g, cfg, "demo")
+        wb.check_external(path.read_bytes(), path, g.org, cfg["month"], cfg, "demo")
+    rule["cases"][2]["pattern"] = "{年月}-销售组织薪酬-华北中心.xlsx"
+    with pytest.raises(ValueError, match="多个分组"):
+        wb.read_groups(cfg, "demo", "")
+
+
+def test_rule_editor(qt, tmp_path):
+    from PySide6.QtWidgets import QLineEdit, QPushButton
+
+    from rule_ui import Rules
+
+    w = app.Main(mail.Store(tmp_path / "db"))
+    s = w.split
+    s.advanced_button.click()
+    panel = s.pages.currentWidget()
+    rules = panel.findChild(Rules)
+    rules.editor(0, True)
+    editor = s.pages.currentWidget()
+
+    def click(page, title):
+        next(b for b in page.findChildren(QPushButton) if b.text() == title).click()
+
+    click(editor, "删除")
+    qt.processEvents()
+    for value in ("甲， 丙", "乙"):
+        click(editor, "新增执行方式")
+        for key, text in [
+            ("判断列", "AH"),
+            ("指定值", value),
+            ("如 D, F", "d，f"),
+            ("必填，如 {年月}-{组织名称}.xlsx", wb.DEFAULT_PATTERN),
+        ]:
+            click(editor, "保存")
+            assert s.pages.currentWidget() == editor
+            [f for f in editor.findChildren(QLineEdit) if f.placeholderText() == key][
+                -1
+            ].setText(text)
+    next(
+        b
+        for b in editor.findChildren(QPushButton)
+        if b.toolTip() == "下移" and b.isEnabled()
+    ).click()
+    click(editor, "保存")
+    assert len(s.options["rules"]) == 1
+    click(panel, "保存")
+    s.src.clear()  # Keep rule selection independent of local payroll files.
+    s.method.setCurrentIndex(1)
+    rule = wb.active_rule(s.cfg())
+    assert [c["value"] for c in rule["cases"]] == ["乙", "甲,丙"]
+    assert rule["cases"][0]["columns"] == ["D", "F"]
+    s.restore(s.cfg())
+    assert wb.active_rule(s.cfg()) == rule
+    w.close()
+
+
+def test_no_implicit_grouping():
+    rule = wb.default_rule({})
+    assert "columns" not in rule
+    old = rule | {"columns": ["E"], "cases": []}
+    assert wb.migrate_rule(old)["cases"][0]["columns"] == ["E"]
+    case = {"when": "D", "value": "甲", "columns": ["E"], "pattern": wb.DEFAULT_PATTERN}
+    converted = wb.migrate_rule(old | {"cases": [case]})
+    assert "columns" not in converted and converted["cases"] == [case]
+    with pytest.raises(ValueError, match="未匹配"):
+        wb.route(converted, {"D": "乙", "E": "部门"}, 9)
+    with pytest.raises(ValueError, match="判断列"):
+        wb.rule_columns(rule | {"cases": [*rule["cases"], case]})
+    with pytest.raises(ValueError, match="至少"):
+        wb.rule_columns(old)
+
+
+def test_required_case_fields():
+    rule = wb.default_rule({})
+    assert "pattern" not in rule
+    legacy = {
+        "name": "历史",
+        "sep": "-",
+        "pattern": "原-{组织名称}.xlsx",
+        "cases": [
+            {"when": "D", "value": "甲", "columns": ["E"], "pattern": ""},
+            {
+                "when": "D",
+                "value": "乙",
+                "columns": ["D"],
+                "pattern": "新-{组织名称}.xlsx",
+            },
+        ],
+    }
+    migrated = wb.migrate_rule(legacy)
+    assert "pattern" not in migrated
+    assert [c["pattern"] for c in migrated["cases"]] == [
+        legacy["pattern"],
+        legacy["cases"][1]["pattern"],
+    ]
+    for key in ["when", "value", "columns", "pattern"]:
+        with pytest.raises(ValueError):
+            wb.rule_columns(rule | {"cases": [migrated["cases"][0] | {key: ""}]})
+
+
+def test_multiple_condition_values(sample):
+    rule = wb.default_rule(sample)
+    case = {
+        "when": "B",
+        "value": " 8, 9，8 ",
+        "columns": ["G"],
+        "pattern": wb.DEFAULT_PATTERN,
+    }
+    rule["cases"] = [case, case | {"value": "5，6,7"}]
+    cfg = sample | {"rules": [rule], "selected_rule": rule["name"]}
+    src = Path(sample["input"])
+    book = load_workbook(BytesIO(wb.plain(src.read_bytes(), "demo")))
+    for row in range(5, 10):
+        book.active.cell(row, 7, "特殊组织" if row >= 8 else "其他组织")
+    book.active["B9"] = "9"
+    src.write_bytes(wb.encode(book, "demo"))
+    groups, raw = wb.read_groups(cfg, "demo", "")
+    assert [(g.org, len(g.rows)) for g in groups] == [("其他组织", 3), ("特殊组织", 2)]
+    special = groups[1]
+    assert [r[0] for r in special.rows] == [8, "9"]
+    path = Path(wb.write_group(special, raw, cfg, "demo"))
+    wb.audit(path, special, cfg, "demo")
+    wb.check_external(path.read_bytes(), path, special.org, cfg["month"], cfg, "demo")
+    with pytest.raises(ValueError, match="未匹配"):
+        wb.route(rule, {"B": "18", "G": "其他组织"}, 10)
+    with pytest.raises(ValueError, match="指定值"):
+        wb.condition_values(" ，, ")
+
+
+def test_split_method_opens_below(qt, tmp_path):
+    from PySide6.QtCore import QPoint
+
+    w = app.Main(mail.Store(tmp_path / "db"))
+    w.resize(860, 640)
+    w.move(0, 0)
+    w.show()
+    qt.processEvents()
+    picker = w.split.method
+    for count in (2, 30):
+        rules = [wb.default_rule({}) | {"name": f"规则 {n}"} for n in range(count)]
+        w.split.set_rules(rules, rules[-1]["name"])
+        picker.showPopup()
+        qt.processEvents()
+        view = picker.view()
+        bottom = picker.mapToGlobal(QPoint(0, picker.height())).y()
+        assert view.viewport().mapToGlobal(QPoint()).y() >= bottom
+        assert view.viewport().rect().intersects(view.visualRect(view.currentIndex()))
+        picker.hidePopup()
+    w.close()
+
+
+def test_workspace_folder(qt, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QPushButton
+
+    db = mail.Store(tmp_path / "workspace.db")
+    w = app.Main(db)
+    w.show()
+    w.nav.button(4).click()
+    qt.processEvents()
+    assert w.workspace.isVisible() and not w.workspace.text()
+    assert w.nav.button(4).y() < w.nav.button(0).y()
+    dest = w.split.dest.text()
+    folder = tmp_path / "工资资料"
+    folder.mkdir()
+    choices = iter([str(folder), ""])
+    monkeypatch.setattr(
+        app.QFileDialog, "getExistingDirectory", lambda *args: next(choices)
+    )
+    choose = next(
+        b
+        for b in w.pages.currentWidget().findChildren(QPushButton)
+        if b.text() == "选择文件夹"
+    )
+    choose.click()
+    assert db.get("workspace") == str(folder)
+    choose.click()
+    assert w.workspace.text() == str(folder) and w.split.dest.text() == dest
+    template = folder / "模板.xlsx"
+    Workbook().save(template)
+    contacts = folder / "收件人.xlsx"
+    wb.export_contacts(contacts, [["华北", "north@example.com", ""]])
+    selections = iter([template, contacts])
+
+    def pick(parent, title, start, filters):
+        assert start == str(folder)
+        return str(next(selections)), ""
+
+    monkeypatch.setattr(app.QFileDialog, "getOpenFileName", pick)
+    for field in (w.workspace_template, w.workspace_contacts):
+        field.parentWidget().findChild(QPushButton).click()
+    assert w.split.tmpl.text() == str(template)
+    assert w.mail.rows[0][0] == "华北"
+    w.close()
+    reopened = app.Main(db)
+    reopened.show_page(4)
+    assert reopened.workspace.text() == str(folder)
+    assert reopened.workspace_template.text() == str(template)
+    assert reopened.workspace_contacts.text() == str(contacts)
+    reopened.close()

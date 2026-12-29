@@ -356,17 +356,26 @@ class MonthPicker(QComboBox):
         self.setDate(QDate(self.year, number, 1))
 
 
-def month():
-    return MonthPicker()
+def month(*, compact=False):
+    picker = MonthPicker()
+    if compact:
+        picker.setFixedWidth(picker.fontMetrics().horizontalAdvance("月" * 10) + 40)
+    return picker
 
 
-def chooser(field, directory=False, *, can_open=False):
+def chooser(field, directory=False, *, can_open=False, workspace=None):
     field.directory = directory
     field.setAcceptDrops(True)
     field.setToolTip("可拖入文件夹" if directory else "可拖入 .xlsx 文件")
 
     def choose():
         start = field.text() or str(Path.home())
+        if (
+            workspace is not None
+            and workspace.text()
+            and Path(workspace.text()).is_dir()
+        ):
+            start = workspace.text()
         if directory:
             path = QFileDialog.getExistingDirectory(field, "选择目录", start)
         else:

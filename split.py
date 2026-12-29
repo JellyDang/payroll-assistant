@@ -1,15 +1,18 @@
 from pathlib import Path
 
-from PySide6.QtCore import QDate, Qt
+from PySide6.QtCore import QDate, QPoint, Qt
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QInputDialog,
     QLineEdit,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
 import workbooks as wb
+from rule_ui import Rules
 from widgets import (
     GREEN,
     box,
@@ -18,7 +21,6 @@ from widgets import (
     checked,
     chooser,
     combo,
-    dialog,
     edit,
     form,
     icon,
@@ -34,19 +36,39 @@ from widgets import (
 )
 
 
+class SplitMethodPicker(QComboBox):
+    def __init__(self):
+        super().__init__()
+        self.addItem("按中心和部门")
+        self.setMaximumWidth(516)
+        self.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        # Use a scrolling list below the field instead of aligning the active item over it.
+        self.setStyleSheet("QComboBox { combobox-popup: 0; }")
+
+    def showPopup(self):
+        bottom = self.mapToGlobal(QPoint(0, self.height())).y()
+        space = self.screen().availableGeometry().bottom() - bottom - 4
+        row_height = max(self.view().sizeHintForRow(0), self.fontMetrics().height())
+        self.setMaxVisibleItems(max(1, min(8, space // row_height)))
+        super().showPopup()
+
+
 class Split(QWidget):
     def __init__(self, app):
         super().__init__()
         self.app = app
         self.groups = []
         self.snapshot = None
-        head = label("工资表拆分", "title")
-        self.date = month()
+        head = label("拆表", "title")
+        self.date = month(compact=True)
         self.src = edit(hint="请选择原始工资表")
         self.pw = edit(str(QDate.currentDate().year()), hint="打开密码", secret=True)
         self.pw.setMaximumWidth(165)
-        self.tmpl = edit(hint="选择包含表头和格式的模板")
-        self.dest = edit(hint="请选择输出目录")
+        self.tmpl = app.workspace_template
+        self.dest = edit()
+        self.dest.directory = True
+        self.dest.setParent(self)
+        self.dest.hide()
         self.enc = QCheckBox("加密输出")
         self.enc.setChecked(True)
         self.same = QCheckBox("沿用原表密码")
@@ -68,9 +90,8 @@ class Split(QWidget):
             "last": "",
             "write": 5,
             "wcol": "B",
-            "sep": "-",
+            "rules": [wb.default_rule({})],
             "policy": "跳过",
-            "pattern": wb.DEFAULT_PATTERN,
             "employee": "B",
             "amounts": "V",
             "performance_pay": "S",
@@ -109,37 +130,22 @@ class Split(QWidget):
         self.runbtn.setEnabled(False)
         self.to_mail = btn("前往邮件发送", self.jump, "link")
         self.to_mail.hide()
-        self.method = combo(["按中心和部门"])
-        self.method.setMinimumWidth(160)
+        self.method = SplitMethodPicker()
+        self.method.currentIndexChanged.connect(self.rule_changed)
+        self.advanced_button = btn("高级设置  ›", self.advanced, "link")
         opts = form(
             [
-                (
-                    "工资月份",
-                    box((self.date, 1), 25, "拆分方式", (self.method, 1)),
-                ),
+                ("工资月份", self.date),
                 (
                     "原始工资表",
                     box((self.src, 1), self.pw, chooser(self.src, can_open=True)),
                 ),
-                (
-                    "工资表模板",
-                    box((self.tmpl, 1), chooser(self.tmpl, can_open=True)),
-                ),
-                (
-                    "输出目录",
-                    box((self.dest, 1), chooser(self.dest, True, can_open=True)),
-                ),
+                ("拆分方式", box((self.method, 1), self.advanced_button, None)),
             ]
         )
         content = stack(
             opts,
-            box(
-                self.enc,
-                self.same,
-                self.outpw,
-                None,
-                btn("高级设置  ﹀", self.advanced, "link"),
-            ),
+            box(self.enc, self.same, self.outpw, None),
             line(),
             box(
                 label("拆分预览", "heading"),
@@ -172,7 +178,9 @@ class Split(QWidget):
                 1,
             ),
         )
-        QVBoxLayout(self).addWidget(main)
+        self.pages = QStackedWidget()
+        QVBoxLayout(self).addWidget(self.pages)
+        self.pages.addWidget(main)
         for w in (self.src, self.tmpl, self.dest, self.pw, self.outpw):
             w.textChanged.connect(self.invalidate)
         self.date.dateChanged.connect(self.invalidate)
@@ -205,14 +213,33 @@ class Split(QWidget):
             self.reset_destination()
 
     def invalidate(self):
+        self.generated = {}
         self.groups = []
         self.grid.setRowCount(0)
         self.runbtn.setEnabled(False)
         self.to_mail.hide()
         self.summary.clear()
 
+    def set_rules(self, rules, selected):
+        self.options["rules"] = rules
+        self.method.blockSignals(True)
+        self.method.clear()
+        self.method.addItems([r["name"] for r in rules])
+        self.method.setCurrentIndex(max(0, self.method.findText(selected)))
+        self.method.blockSignals(False)
+        self.method.setToolTip(self.method.currentText())
+
+    def rule_changed(self):
+        self.method.setToolTip(self.method.currentText())
+        self.invalidate()
+        if self.src.text() and self.tmpl.text():
+            self.preview()
+
     def cfg(self):
+        rule = self.options["rules"][self.method.currentIndex()]
         return self.options | {
+            "selected_rule": rule["name"],
+            "sep": rule["sep"],
             "input": self.src.text().strip(),
             "template": self.tmpl.text().strip(),
             "dest": self.dest.text().strip(),
@@ -225,8 +252,13 @@ class Split(QWidget):
     def restore(self, cfg):
         self.invalidate()
         self.options.update({k: cfg[k] for k in self.options if k in cfg})
+        default = wb.default_rule(cfg)
         if tuple(cfg.get("keys", wb.GROUP_COLUMNS)) != wb.GROUP_COLUMNS:
-            self.options["pattern"] = wb.DEFAULT_PATTERN
+            default["cases"][0]["pattern"] = wb.DEFAULT_PATTERN
+        self.set_rules(
+            [wb.migrate_rule(r) for r in cfg.get("rules") or [default]],
+            cfg.get("selected_rule", ""),
+        )
         for w, key in [
             (self.src, "input"),
             (self.tmpl, "template"),
@@ -245,6 +277,8 @@ class Split(QWidget):
         self.outpw.clear()
 
     def advanced(self):
+        if self.pages.currentIndex() != 0:
+            return
         opt = self.options
         fields = {
             k: edit(opt[k])
@@ -252,8 +286,6 @@ class Split(QWidget):
                 "first",
                 "last",
                 "wcol",
-                "sep",
-                "pattern",
                 "employee",
                 "amounts",
                 "performance_pay",
@@ -266,17 +298,6 @@ class Split(QWidget):
         for key, title in pay_fields.items():
             fields[key].setAccessibleName(title)
             fields[key].setPlaceholderText("原表列号")
-
-        def validate():
-            for key, title in pay_fields.items():
-                value = fields[key].text().strip().upper()
-                if value and (
-                    not value.isascii()
-                    or not value.isalpha()
-                    or len(value) > 3
-                    or wb.col(value) > 16384
-                ):
-                    raise ValueError(f"{title}请填写一个有效列号（A 至 XFD）")
 
         fields["last"].setPlaceholderText("自动")
         fields["policy"] = combo(["跳过", "覆盖", "自动重命名"])
@@ -305,20 +326,34 @@ class Split(QWidget):
                         True,
                     ),
                 ),
-                ("分组连接符", f["sep"]),
-                ("命名规则", f["pattern"]),
-                (
-                    "",
-                    label(
-                        "可用 {年月}、{组织名称}、{字段1}、{字段2}、{D} 等",
-                        "note",
-                        True,
-                    ),
-                ),
                 ("同名文件", f["policy"]),
             ]
         )
-        if dialog(self, "高级设置", panel, width=600, validate=validate):
+
+        rules = Rules(self)
+        error = label("", "note", True)
+        error.setStyleSheet("color: #b42318")
+
+        def back():
+            self.pages.setCurrentIndex(0)
+            self.pages.removeWidget(settings)
+            settings.deleteLater()
+            self.advanced_button.setFocus()
+
+        def save():
+            for key, title in pay_fields.items():
+                value = fields[key].text().strip().upper()
+                if value and (
+                    not value.isascii()
+                    or not value.isalpha()
+                    or len(value) > 3
+                    or wb.col(value) > 16384
+                ):
+                    error.setText(f"{title}请填写一个有效列号（A 至 XFD）")
+                    fields[key].setFocus()
+                    fields[key].selectAll()
+                    return
+            changes = {}
             for k, w in f.items():
                 if hasattr(w, "value"):
                     v = w.value()
@@ -326,12 +361,36 @@ class Split(QWidget):
                     v = w.currentText().strip()
                 else:
                     v = w.text()
-                opt[k] = (
+                changes[k] = (
                     v.upper().strip()
                     if k in ("first", "last", "wcol", *pay_fields)
                     else v
                 )
-            self.invalidate()
+            changes["rules"] = rules.rules
+            selected = rules.rules[rules.selected]["name"]
+            if any(opt[k] != v for k, v in changes.items()):
+                opt.update(changes)
+                self.set_rules(rules.rules, selected)
+                self.invalidate()
+            self.app.db.put("split", self.cfg())
+            back()
+
+        settings = stack(
+            label("高级设置", "title"),
+            line(),
+            (
+                page(
+                    stack(rules, line(), panel, None, margins=(0, 12, 8, 12)),
+                    (error, 1),
+                    btn("关闭", back),
+                    btn("保存", save, "primary"),
+                ),
+                1,
+            ),
+        )
+        self.pages.addWidget(settings)
+        self.pages.setCurrentWidget(settings)
+        fields["start"].setFocus()
 
     def toggle(self):
         visible = sum(not self.grid.isRowHidden(i) for i in range(self.grid.rowCount()))
@@ -357,6 +416,8 @@ class Split(QWidget):
             }
         self.invalidate()
         cfg = self.cfg()
+        if not Path(cfg["template"]).is_file():
+            return warn(self, "请先在「工作空间」选择有效的工资表模板。")
         pw = self.pw.text()
         tpw = None
 
@@ -375,7 +436,8 @@ class Split(QWidget):
             self.grid.setRowCount(len(self.groups))
             for i, g in enumerate(self.groups):
                 cell(self.grid, i, 0, "", selections.get(g.org, not selections))
-                cell(self.grid, i, 1, g.org)
+                mode = f"方式 {g.branch}"
+                cell(self.grid, i, 1, g.org).setToolTip(f"{g.org} · {mode}")
                 cell(self.grid, i, 2, len(g.rows))
                 for column, value in enumerate(totals[i], 3):
                     text = f"{value:,.2f}" if value is not None else "—"
@@ -388,8 +450,15 @@ class Split(QWidget):
                     self.grid,
                     i,
                     6,
-                    "已存在" if exists else "正常",
-                    color="#bd6900" if exists else GREEN,
+                    "条件重叠" if g.overlaps else "已存在" if exists else "正常",
+                    color="#bd6900" if exists or g.overlaps else GREEN,
+                ).setToolTip(
+                    (
+                        f"{g.overlaps} 行命中多个条件，采用{mode}。"
+                        if g.overlaps
+                        else mode
+                    )
+                    + (" 文件已存在" if exists else "")
                 )
             self.grid.blockSignals(False)
             self.summary.setText(
@@ -422,7 +491,7 @@ class Split(QWidget):
         if not ids or cfg != self.snapshot:
             return warn(self, "请先重新预览")
         if not cfg["dest"]:
-            return warn(self, "请选择输出目录")
+            return warn(self, "请先选择原始工资表以确定输出目录")
         password = (
             (self.pw.text() if cfg["same"] else self.outpw.text())
             if cfg["encrypt"]
@@ -454,15 +523,22 @@ class Split(QWidget):
                     state = "已跳过"
                     if result != "已跳过":
                         sha, summary = wb.audit(result, g, cfg, password)
-                        self.app.db.put("audit:" + sha, [g.org, cfg["month"]])
+                        self.app.db.record_split(cfg["month"], g.org, result, sha)
                         state = "核对通过"
                 except Exception as e:  # noqa: BLE001 - isolate errors for this task or dialog
+                    self.app.db.record_split(cfg["month"], g.org, None, None)
                     state = "失败"
                     result = str(e)
                 results[i] = (state, result, summary)
                 self.app.db.log(
-                    "工资表拆分",
-                    cfg["month"] + " " + g.org + " " + result,
+                    "拆表",
+                    cfg["month"]
+                    + " "
+                    + cfg["selected_rule"]
+                    + " "
+                    + g.org
+                    + " "
+                    + result,
                     state,
                 )
             return results
@@ -481,11 +557,6 @@ class Split(QWidget):
                 if status == "核对通过":
                     count += 1
                     generated[groups[i].org] = info
-            if generated:
-                self.app.db.put(
-                    "output:" + cfg["month"],
-                    str(Path(next(iter(generated.values()))).parent),
-                )
             self.generated = generated
             self.to_mail.setVisible(count > 0)
             self.summary.setText(f"核对通过 {count} / {len(ids)} 份")

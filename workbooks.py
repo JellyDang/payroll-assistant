@@ -5,6 +5,7 @@ import re
 import tempfile
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import lru_cache
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -103,12 +104,145 @@ def source(path, password, *, template=False):
 GROUP_COLUMNS = ("D", "E")
 
 
+def default_rule(cfg):
+    return {
+        "name": "按中心和部门",
+        "sep": cfg.get("sep", "-"),
+        "cases": [
+            {
+                "all_rows": True,
+                "columns": list(GROUP_COLUMNS),
+                "pattern": cfg.get("pattern") or DEFAULT_PATTERN,
+            }
+        ],
+    }
+
+
+def active_rule(cfg):
+    if not cfg.get("rules"):
+        return default_rule(cfg)
+    for rule in cfg["rules"]:
+        if rule["name"] == cfg.get("selected_rule"):
+            return rule
+    raise ValueError("请选择有效的拆分规则")
+
+
+def parse_columns(text):
+    keys = re.split(r"[,，、+\s]+", text.strip().upper())
+    if not all(re.fullmatch("[A-Z]{1,3}", k) and col(k) <= 16384 for k in keys):
+        raise ValueError("拆分列请填写 A 至 XFD 的列号，多列用逗号分隔")
+    if len(keys) != len(set(keys)):
+        raise ValueError("拆分列不能重复")
+    return keys
+
+
+@lru_cache(maxsize=256)
+def condition_values(text):
+    values = tuple(
+        dict.fromkeys(v.strip() for v in re.split("[,，]", text) if v.strip())
+    )
+    if not values:
+        raise ValueError("请填写至少一个指定值，如 8,9")
+    return values
+
+
+def rule_variables(rule, branch, parts, month):
+    values = months(month) | {
+        "规则名称": rule["name"],
+        "组织名称": rule["sep"].join(p for p in parts if p),
+    }
+    if branch.get("when"):
+        values[branch["when"]] = ",".join(condition_values(branch["value"]))
+    for i, (key, value) in enumerate(zip(branch["columns"], parts), 1):
+        values.update({key: value, f"字段{i}": value})
+    for key, title in (("D", "中心"), ("E", "部门")):
+        if key in values:
+            values[title] = values[key]
+    return values
+
+
+def migrate_rule(rule):
+    migrated = rule.copy()
+    columns = migrated.pop("columns", None)
+    inherited = migrated.pop("pattern", None)
+    cases = [c.copy() for c in rule["cases"]]
+    if columns and not cases:
+        cases.append(
+            {
+                "columns": columns,
+                "all_rows": True,
+                "pattern": inherited or DEFAULT_PATTERN,
+            }
+        )
+    for case in cases:
+        if inherited and not case.get("pattern"):
+            case["pattern"] = inherited
+        if (
+            len(cases) == 1
+            and case.get("when") == case.get("value") == ""
+            and (inherited or columns)
+        ):
+            case.pop("when")
+            case.pop("value")
+            case["all_rows"] = True
+    migrated["cases"] = cases
+    return migrated
+
+
+def rule_columns(rule):
+    cases = rule["cases"]
+    if not cases:
+        raise ValueError("请至少设置一条执行方式")
+    keys = set()
+    for n, case in enumerate(cases, 1):
+        if not case.get("pattern", "").strip():
+            raise ValueError(f"方式 {n} 请填写命名规则")
+        if not case["columns"]:
+            raise ValueError("请填写执行方式的拆分列")
+        keys.update(case["columns"])
+        if case.get("all_rows"):
+            if len(cases) > 1:
+                raise ValueError("多条执行方式均需填写判断列和指定值")
+        elif case.get("when", "").strip() and case.get("value", "").strip():
+            condition_values(case["value"])
+            keys.add(case["when"])
+        else:
+            raise ValueError("请为每条执行方式填写判断列和指定值")
+    return keys
+
+
+def route(rule, values, i):
+    matches = [
+        n
+        for n, c in enumerate(rule["cases"], 1)
+        if c.get("all_rows") or values[c["when"]] in condition_values(c["value"])
+    ]
+    if not matches:
+        raise ValueError(
+            f"第 {i} 行未匹配任何执行方式，请在高级设置中补充条件后重新预览。"
+        )
+    index = matches[0]
+    branch = rule["cases"][index - 1]
+    parts = tuple(values[k] for k in branch["columns"])
+    if not parts[0]:
+        raise ValueError(
+            f"第 {i} 行缺少拆分列 {branch['columns'][0]} 的值，请检查原表或设置结束行。"
+        )
+    return index, parts, len(matches) > 1
+
+
+def text_value(value):
+    return "" if value is None else str(value).strip()
+
+
 @dataclass
 class Group:
     org: str
     parts: tuple
     rows: list
     name: str
+    branch: int = 1
+    overlaps: int = 0
 
 
 def read_groups(cfg, password, template_password):
@@ -120,13 +254,16 @@ def read_groups(cfg, password, template_password):
     first = col(cfg["first"])
     last = col(cfg["last"]) if cfg["last"] else ws.max_column
     end = cfg["end"] or ws.max_row
-    keys = [col(k) for k in GROUP_COLUMNS]
+    rule = active_rule(cfg)
+    indexes = {key: col(key) for key in rule_columns(rule)}
+    keys = set(indexes.values())
     if min(keys) < first or max(keys) > ws.max_column:
-        raise ValueError("请检查原表的 D 列（中心）、E 列（部门）和明细起始列。")
+        raise ValueError("判断列和拆分列必须在原表明细起始列与原表末列之间。")
     if last < first or last > ws.max_column or end < start or end > 1048576:
         raise ValueError("请检查数据起止行、列")
     formulas = load_workbook(BytesIO(raw), read_only=True, data_only=False)[ws.title]
     groups = defaultdict(list)
+    overlaps = defaultdict(int)
     for i, refs in enumerate(
         formulas.iter_rows(
             min_row=start, max_row=end, min_col=first, max_col=max([last, *keys])
@@ -144,30 +281,27 @@ def read_groups(cfg, password, template_password):
         data = [c.value for c in vals[: last - first + 1]]
         if not any(v is not None and str(v).strip() for v in data):
             continue
-        parts = tuple(
-            str(ws.cell(i, j).value).strip() if ws.cell(i, j).value is not None else ""
-            for j in keys
-        )
-        if not parts[0]:
-            raise ValueError(f"第 {i} 行缺少中心（D 列），请检查原表或设置结束行。")
-        groups[parts].append(data)
+        values = {k: text_value(ws.cell(i, j).value) for k, j in indexes.items()}
+        branch, parts, overlap = route(rule, values, i)
+        groups[branch, parts].append(data)
+        overlaps[branch, parts] += overlap
     if not groups:
         raise ValueError(f"从 {cfg['first']}{start} 开始未发现工资明细，请检查原表。")
     out = []
     names = set()
     orgs = set()
-    for parts, rows in groups.items():
-        org = cfg["sep"].join(p for p in parts if p)
-        variables = months(cfg["month"]) | {"组织名称": org}
-        for j, (key, value) in enumerate(zip(GROUP_COLUMNS, parts), 1):
-            variables.update({key: value, f"字段{j}": value})
-        variables.update({"中心": parts[0], "部门": parts[1]})
-        name = filename(cfg["pattern"], variables)
+    for (index, parts), rows in groups.items():
+        branch = rule["cases"][index - 1]
+        variables = rule_variables(rule, branch, parts, cfg["month"])
+        org = variables["组织名称"]
+        name = filename(branch["pattern"], variables)
         if name.casefold() in names or org.casefold() in orgs:
-            raise ValueError(f"多个分组共用同一组织名或文件名，请调整规则（{name}）。")
+            raise ValueError(
+                f"多个分组共用同一组织名或文件名，请调整拆分列或命名规则（{name}）。"
+            )
         names.add(name.casefold())
         orgs.add(org.casefold())
-        out.append(Group(org, parts, rows, name))
+        out.append(Group(org, parts, rows, name, index, overlaps[index, parts]))
     # Validate the template before starting any output.
     template_xml.validate(temp, cfg)
     return out, temp
@@ -332,15 +466,24 @@ def check_external(blob, path, org, month, cfg, password):
     book = load_workbook(BytesIO(plain(blob, password)))
     if len(book.worksheets) != 1:
         raise ValueError("外部附件必须只有一个工作表")
-    indexes = [col(cfg["wcol"]) - 1 + col(k) - col(cfg["first"]) for k in GROUP_COLUMNS]
+    rule = active_rule(cfg)
+    indexes = {
+        k: col(cfg["wcol"]) - 1 + col(k) - col(cfg["first"]) for k in rule_columns(rule)
+    }
+    identity = None
     count = 0
     for row in book.active.iter_rows(min_row=cfg["write"], values_only=True):
         if all(v is None for v in row):
             continue
-        if not indexes or min(indexes) < 0 or max(indexes) >= len(row):
-            raise ValueError("请检查中心、部门列和拆分页的写入位置")
-        parts = [str(row[i]).strip() for i in indexes if row[i] is not None]
-        if cfg["sep"].join(x for x in parts if x) != org:
+        if min(indexes.values()) < col(cfg["wcol"]) - 1 or max(indexes.values()) >= len(
+            row
+        ):
+            raise ValueError("附件缺少判断列或拆分列，请检查拆分规则和模板写入位置")
+        values = {k: text_value(row[j]) for k, j in indexes.items()}
+        index, parts, _ = route(rule, values, cfg["write"] + count)
+        if identity is None:
+            identity = (index, parts)
+        if identity != (index, parts) or rule["sep"].join(x for x in parts if x) != org:
             raise ValueError("附件明细组织与收件组织不一致")
         count += 1
     if not count:

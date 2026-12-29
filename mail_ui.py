@@ -42,7 +42,6 @@ from widgets import (
     btn,
     cell,
     checked,
-    chooser,
     combo,
     confirm,
     dialog,
@@ -123,7 +122,7 @@ class Mail(QWidget):
         self.rows = []
         self.letters = []
         self.entries = []
-        self.batch_names = None
+        self.batch_orgs = None
         self.provider = combo(["Outlook"])
         self.provider.setMinimumWidth(138)
         self.provider.setItemIcon(0, icon("envelope", "#007ad7"))
@@ -239,15 +238,11 @@ class Mail(QWidget):
             self.app.work("正在检测本地 Outlook", scan, done)
 
     def contact_page(self):
-        self.date = month()
-        self.pattern = edit(wb.DEFAULT_PATTERN)
-        self.folder = edit(hint="选择已有的 Excel 附件目录")
-        self.contact_file = edit(hint="选择收件人配置文件（.xlsx）")
+        self.date = month(compact=True)
+        self.contact_file = self.app.workspace_contacts
         self.contact_error = ""
         self.contact_file.textChanged.connect(self.refresh_contacts)
-        self.folder.textChanged.connect(self.folder_changed)
         self.date.dateChanged.connect(self.month_change)
-        self.pattern.textChanged.connect(self.reset_batch)
         self.match_label = label("请添加收件人", "note", True)
         self.extras = btn("", self.show_extras, "link")
         self.contacts = table(
@@ -256,31 +251,7 @@ class Mail(QWidget):
         self.contacts.setMinimumHeight(205)
         self.contacts.cellDoubleClicked.connect(lambda r, c: self.contact_edit(r))
         self.contacts.horizontalHeader().setMinimumSectionSize(68)
-        form1 = form(
-            [
-                (
-                    "工资月份",
-                    box((self.date, 1), 24, "匹配方式", (label("按文件名匹配"), 1)),
-                ),
-                ("附件目录", box((self.folder, 1), chooser(self.folder, True))),
-                (
-                    "收件人配置",
-                    box(
-                        (self.contact_file, 1),
-                        chooser(self.contact_file, can_open=True),
-                    ),
-                ),
-                (
-                    "文件名规则",
-                    box(
-                        (self.pattern, 1),
-                        self.variable_button(
-                            self.pattern, ["年月", "年份", "月份", "组织名称"]
-                        ),
-                    ),
-                ),
-            ]
-        )
+        form1 = form([("工资月份", self.date)])
         self.refresh_button = btn(
             "刷新", self.refresh_contacts, tip="重新读取收件人配置并匹配附件"
         )
@@ -296,53 +267,22 @@ class Mail(QWidget):
             btn("下一步：邮件内容  ›", lambda: self.tabs.setCurrentIndex(1), "primary"),
         )
 
-    def reset_batch(self):
-        self.batch_names = None
-        self.match()
-
-    def split_context(self):
-        split = self.app.split
-        return split.src.text().strip(), split.date.text(), split.dest.text().strip()
-
-    def monthly_folder(self):
-        source, month, dest = self.split_context()
-        if self.date.text() == month and dest:
-            return dest
-        recorded = self.db.get("output:" + self.date.text(), "")
-        if recorded and Path(recorded).is_dir():
-            return recorded
-        if source:
-            return self.app.split.default_destination(self.date.date())
-        return ""
-
-    def folder_changed(self):
-        self.manual_folder = bool(
-            self.folder.text().strip()
-            and self.folder.text().strip() != self.monthly_folder()
-        )
-        self.reset_batch()
-
-    def load_month_folder(self):
-        self.manual_folder = False
-        with QSignalBlocker(self.folder):
-            self.folder.setText(self.monthly_folder())
-        self.reset_batch()
-
     def sync_output(self):
-        context = self.split_context()
-        if context != self.last_split:
-            previous = self.last_split
-            self.last_split = context
+        split = self.app.split
+        generated = getattr(split, "generated", None)
+        if generated and generated is not getattr(self, "last_generated", None):
+            self.use_split(split.cfg(), generated)
+        elif self.last_split != split.date.text():
+            self.last_split = split.date.text()
             self.tabs.setCurrentIndex(0)
-            if context[1] != previous[1] and self.date.text() != context[1]:
-                self.date.setDate(self.app.split.date.date())
-            else:
-                self.load_month_folder()
+            self.date.setDate(split.date.date())
+            self.match()
         elif self.tabs.currentIndex() == 0:
             self.match()
 
     def month_change(self):
-        self.load_month_folder()
+        self.batch_orgs = None
+        self.match()
         if hasattr(self, "deadline"):
             self.deadline.setDate(
                 self.date.date().addDays(1 - self.date.date().day()).addDays(26)
@@ -350,16 +290,15 @@ class Mail(QWidget):
             self.populate()
 
     def use_split(self, cfg, generated):
-        self.last_split = self.split_context()
-        self.date.setDate(QDate.fromString(cfg["month"] + "1日", "yyyy年M月d日"))
-        self.folder.setText(cfg["dest"])
-        self.manual_folder = False
-        self.pattern.setText(cfg["pattern"])
-        self.batch_names = {org: Path(path).name for org, path in generated.items()}
+        self.last_generated = generated
+        self.last_split = cfg["month"]
+        self.date.setDate(self.app.split.date.date())
+        self.batch_orgs = set(generated)
         self.tabs.setCurrentIndex(0)
         self.match()
 
     def refresh_contacts(self):
+        self.tabs.setCurrentIndex(0)
         path = self.contact_file.text().strip()
         self.rows = []
         self.contact_error = ""
@@ -411,14 +350,12 @@ class Mail(QWidget):
         dialog(self, "未分配附件 · 不会创建草稿", listing, "关闭", 650)
 
     def match(self):
-        self.matches = match_files(
-            self.rows,
-            self.folder.text().strip(),
-            self.date.text(),
-            self.pattern.text(),
-            batch_names=self.batch_names,
-        )
-        base = Path(self.folder.text().strip())
+        outputs = self.db.split_results(self.date.text())
+        if self.batch_orgs is not None:
+            outputs = {
+                org: record for org, record in outputs.items() if org in self.batch_orgs
+            }
+        self.matches = match_files(self.rows, outputs)
         config_path = self.contact_file.text().strip()
         excluded = (
             Path(config_path).resolve()
@@ -431,16 +368,11 @@ class Mail(QWidget):
                 for f, status in self.matches
             ]
         used = {f for f, status in self.matches if f} | {excluded}
-        self.unmatched = []
-        if self.folder.text().strip() and base.is_dir():
-            self.unmatched = sorted(
-                p.name
-                for p in base.iterdir()
-                if p.is_file()
-                and p.suffix.lower() == ".xlsx"
-                and not p.name.startswith("~$")
-                and p.resolve() not in used
-            )
+        self.unmatched = sorted(
+            path.name
+            for record in outputs.values()
+            if (path := Path(record["path"])) not in used and path.is_file()
+        )
         self.extras.setVisible(bool(self.unmatched))
         self.extras.setText(f"未分配 {len(self.unmatched)} 份")
         self.contacts.setRowCount(len(self.rows))
@@ -457,8 +389,7 @@ class Mail(QWidget):
                 "✓ 已匹配" if file else status,
                 color=GREEN if file else "#ae4b10",
             )
-            if file:
-                a.setToolTip(str(file))
+            a.setToolTip(str(file) if file else status)
             if self.contacts.cellWidget(i, 4) is None:
                 self.contacts.setCellWidget(
                     i, 4, btn("编辑", lambda i=i: self.contact_edit(i), "link")
@@ -466,7 +397,7 @@ class Mail(QWidget):
         self.match_label.setText(
             f"{count} / {len(self.rows)} 个组织已匹配附件"
             if self.rows
-            else self.contact_error or "请选择收件人配置文件"
+            else self.contact_error or "请在「工作空间」选择收件人配置文件"
         )
 
     def editor_page(self):
@@ -583,9 +514,7 @@ class Mail(QWidget):
         fields = QPlainTextEdit("\n".join(k + "=" + v for k, v in self.custom.items()))
         signature = QPlainTextEdit(self.db.get("signature", "人力资源部"))
         signature.setMaximumHeight(95)
-        pw = edit(
-            self.attachment_pw, "外部附件核验用，仅在插入密码变量时写入正文", True
-        )
+        pw = edit(self.attachment_pw, "仅在插入附件密码变量时写入正文", True)
 
         def validate():
             for s in fields.toPlainText().splitlines():
@@ -685,10 +614,6 @@ class Mail(QWidget):
 
     def cfg(self):
         return self.template() | {
-            "folder": self.folder.text(),
-            "manual_folder": self.manual_folder
-            and self.last_split == self.split_context(),
-            "pattern": self.pattern.text(),
             "template": self.templates.currentText(),
             "account": self.account.currentText(),
             "contact_file": self.contact_file.text().strip(),
@@ -708,16 +633,11 @@ class Mail(QWidget):
         )
         self.templates.setCurrentText(cfg.get("template", DEFAULT))
         self.load_template(cfg)
-        self.last_split = self.split_context()
-        folder = self.monthly_folder()
-        if cfg.get("month") == self.date.text() and (
-            cfg.get("manual_folder") or not folder
-        ):
-            folder = cfg.get("folder", "") or folder
-        self.manual_folder = False
-        self.folder.setText(folder)
-        self.pattern.setText(cfg.get("pattern", wb.DEFAULT_PATTERN))
-        self.batch_names = None
+        self.last_split = self.app.split.date.text()
+        saved_month = QDate.fromString(cfg.get("month", "") + "1日", "yyyy年M月d日")
+        if saved_month.isValid():
+            with QSignalBlocker(self.date):
+                self.date.setDate(saved_month)
         with QSignalBlocker(self.contact_file):
             self.contact_file.setText(cfg.get("contact_file", ""))
         if self.contact_file.text().strip():
@@ -950,10 +870,8 @@ class Mail(QWidget):
         ):
             return
 
-        cfg, pw = self.app.split.cfg(), self.attachment_pw
-
         def run(w):
-            failures = preflight(self.db, selected, month, cfg, pw, mode)
+            failures = preflight(self.db, selected, month, mode)
             if failures:
                 self.db.log(
                     "创建草稿",
@@ -1280,14 +1198,13 @@ class Mail(QWidget):
         ):
             return
 
-        cfg, pw = self.app.split.cfg(), self.attachment_pw
         month = self.send_month.text()
 
         def run(w):
             ok = 0
             fails = []
             with connect(mode, account, graph) as provider:
-                fails = preflight(self.db, entries, month, cfg, pw, mode, provider)
+                fails = preflight(self.db, entries, month, mode, provider)
                 if check_only:
                     return len(ids) - len(fails), fails
                 if fails:
