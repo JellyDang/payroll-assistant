@@ -172,7 +172,84 @@ def _set_value(cell, value):
     cell.insertBefore(node, cell.firstChild)
 
 
-def _write_rows(sheet, rows, start, left):
+class _DetailStyles:
+    """Append styles for detail cells without modifying shared template styles."""
+
+    def __init__(self, parts):
+        self.root = _xml(parts["xl/styles.xml"]).documentElement
+        self.borders = _children(self.root, "borders")[0]
+        self.formats = _children(self.root, "cellXfs")[0]
+        self.original = _children(self.formats, "xf")
+        self.original_borders = _children(self.borders, "border")
+        self.border_ids = {}
+        self.style_ids = {}
+
+    def _border(self, index):
+        if index in self.border_ids:
+            return self.border_ids[index]
+        border = self.original_borders[index].cloneNode(True)
+        changed = False
+        order = [
+            "start",
+            "end",
+            "left",
+            "right",
+            "top",
+            "bottom",
+            "diagonal",
+            "vertical",
+            "horizontal",
+        ]
+        for name in ("left", "right", "top", "bottom"):
+            sides = _children(border, name)
+            if sides and sides[0].getAttribute("style") not in ("", "none"):
+                continue
+            side = _element(border, name, style="thin")
+            side.appendChild(_element(side, "color", auto=1))
+            if sides:
+                border.replaceChild(side, sides[0])
+            else:
+                following = next(
+                    (
+                        n
+                        for n in border.childNodes
+                        if n.localName in order[order.index(name) + 1 :]
+                    ),
+                    None,
+                )
+                border.insertBefore(side, following)
+            changed = True
+        result = index
+        if changed:
+            result = len(_children(self.borders, "border"))
+            self.borders.appendChild(border)
+            self.borders.setAttribute("count", str(result + 1))
+        self.border_ids[index] = result
+        return result
+
+    def framed(self, style):
+        index = int(style or 0)
+        if index not in self.style_ids:
+            xf = self.original[index]
+            old = int(xf.getAttribute("borderId") or 0)
+            new = self._border(old)
+            result = index
+            if old != new or xf.getAttribute("applyBorder") in ("false", "0"):
+                copy = xf.cloneNode(True)
+                copy.setAttribute("borderId", str(new))
+                copy.setAttribute("applyBorder", "1")
+                result = len(_children(self.formats, "xf"))
+                self.formats.appendChild(copy)
+                self.formats.setAttribute("count", str(result + 1))
+            self.style_ids[index] = str(result)
+        return self.style_ids[index]
+
+    def save(self, parts):
+        if len(self.original) != len(_children(self.formats, "xf")):
+            parts["xl/styles.xml"] = _serialize(self.root)
+
+
+def _write_rows(sheet, rows, start, left, styles):
     data = _children(sheet, "sheetData")[0]
     existing = {int(r.getAttribute("r")): r for r in _children(data, "row")}
     columns = {}
@@ -222,8 +299,6 @@ def _write_rows(sheet, rows, start, left):
             for j, value in enumerate(rows[n - start], left):
                 cell = cells.get(j)
                 if cell is None:
-                    if value is None:
-                        continue
                     cell = _element(row, "c", r=f"{letter(j)}{n}")
                     cells[j] = cell
                 if not cell.hasAttribute("s"):
@@ -235,6 +310,7 @@ def _write_rows(sheet, rows, start, left):
                     style = style or columns.get(j, "") or first_styles.get(j, "")
                     if style:
                         cell.setAttribute("s", style)
+                cell.setAttribute("s", styles.framed(cell.getAttribute("s")))
                 _set_value(cell, value)
             for j in sorted(cells):
                 row.appendChild(cells[j])
@@ -268,7 +344,9 @@ def validate(raw, cfg):
 
 def render(raw, rows, cfg):
     parts, target, sheet = _load_template(raw, cfg)
-    _write_rows(sheet, rows, cfg["write"], col(cfg["wcol"]))
+    styles = _DetailStyles(parts)
+    _write_rows(sheet, rows, cfg["write"], col(cfg["wcol"]), styles)
+    styles.save(parts)
     _clean_strings(parts, sheet)
     parts[target] = _serialize(sheet)
     buf = BytesIO()
@@ -278,7 +356,7 @@ def render(raw, rows, cfg):
     return buf.getvalue()
 
 
-def verify(raw, result, cfg):
+def verify(raw, result, cfg, rows):
     """Check the serialized package independently of the value writer."""
     from xml.etree import ElementTree as ET
 
@@ -289,10 +367,13 @@ def verify(raw, result, cfg):
         if set(archive.namelist()) != set(original):
             raise ValueError("模板文件结构发生变化")
         for name, blob in original.items():
-            if name not in (target, "xl/sharedStrings.xml") and blob != archive.read(
-                name
-            ):
+            if name not in (
+                target,
+                "xl/sharedStrings.xml",
+                "xl/styles.xml",
+            ) and blob != archive.read(name):
                 raise ValueError(f"模板资源发生变化：{name}")
+        actual_styles = archive.read("xl/styles.xml")
         before = ET.fromstring(original[target])
         after = ET.fromstring(archive.read(target))
 
@@ -325,17 +406,31 @@ def verify(raw, result, cfg):
         return {c.get("r").rstrip("0123456789"): c.get("s") for c in r if c.get("r")}
 
     first = styles(old.get(start, []))
+    framed = _DetailStyles(original)
+    left = col(cfg["wcol"])
+    detail = [letter(j) for j in range(left, left + len(rows[0]))]
+    if any(n not in new for n in range(start, start + len(rows))):
+        raise ValueError("明细行缺失")
     for n, row in new.items():
         expected = styles(old.get(n, []))
         actual = styles(row)
-        for key in expected.keys() | actual.keys():
-            style = expected.get(key)
-            if n >= start and style is None and key in actual:
+        if start <= n < start + len(rows):
+            for key in detail:
                 inherited = (
                     row.get("s") if row.get("customFormat") in ("1", "true") else None
                 )
-                style = inherited or defaults.get(key) or first.get(key)
-                if key in expected and actual[key] is None:
-                    continue
-            if actual.get(key) != style:
+                base = (
+                    expected.get(key)
+                    or inherited
+                    or defaults.get(key)
+                    or first.get(key)
+                )
+                if actual.get(key) != framed.framed(base):
+                    raise ValueError(f"{key}{n} 明细格式或框线不一致")
+                expected[key] = actual[key]
+        for key in expected.keys() | actual.keys():
+            if actual.get(key) != expected.get(key):
                 raise ValueError(f"{key}{n} 模板格式不一致")
+    framed.save(original)
+    if original["xl/styles.xml"] != actual_styles:
+        raise ValueError("模板样式或明细框线发生异常变化")

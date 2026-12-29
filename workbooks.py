@@ -190,7 +190,7 @@ def write_group(group, raw, cfg, password):
                 path = folder / f"{Path(group.name).stem} ({n}).xlsx"
                 n += 1
     data = template_xml.render(raw, group.rows, cfg)
-    template_xml.verify(raw, data, cfg)
+    template_xml.verify(raw, data, cfg, group.rows)
     result = encrypt(data, password)
     with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmp:
         tmp_path = Path(tmp.name)

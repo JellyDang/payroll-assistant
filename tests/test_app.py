@@ -141,7 +141,14 @@ def test_roundtrip(sample):
         and sh["B7"].value is None
         and sh["AH5"].value is None
     )
-    assert sh["V5"].border.left.style is None
+    for row in sh["B5:W6"]:
+        for cell in row:
+            assert all(
+                getattr(cell.border, side).style == "thin"
+                for side in ("left", "right", "top", "bottom")
+            )
+    for coord in ("A5", "B7", "X6"):
+        assert sh[coord].border.left.style is None
 
 
 def test_groups(sample):
@@ -180,7 +187,7 @@ def test_template(sample):
         assert set(src.namelist()) == set(dst.namelist())
         assert [
             name for name in src.namelist() if src.read(name) != dst.read(name)
-        ] == ["xl/worksheets/sheet1.xml"]
+        ] == ["xl/styles.xml", "xl/worksheets/sheet1.xml"]
     template_sheet = load_workbook(original).active
     assert out["I5"].number_format == template_sheet["I5"].number_format
     for address, column in [("S5", "R"), ("V5", "V")]:
@@ -1005,6 +1012,7 @@ def test_preserve_detail_styles_and_remove_old_rows(sample):
     )
     assert out["V5"].number_format == "#,##0.00" and out["V6"].number_format == "0.000"
     assert out["I5"].border.bottom.style == "double"
+    assert out["I5"].border.left.style == "thin"
     assert out["B7"].value is None and out.row_dimensions[5].height == 35
 
 
@@ -1018,7 +1026,7 @@ def test_template_format_verification(sample):
         for name in original.namelist():
             content = original.read(name)
             if name == "xl/worksheets/sheet1.xml":
-                content = content.replace(b'r="B5"', b'r="B5" s="10"')
+                content = content.replace(b'r="B5" s="', b'r="B5" s="99')
             modified.writestr(name, content)
     with pytest.raises(ValueError, match="B5"):
-        wb.template_xml.verify(raw, buf.getvalue(), sample)
+        wb.template_xml.verify(raw, buf.getvalue(), sample, [[1, 2, 3]])
