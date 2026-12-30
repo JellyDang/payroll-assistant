@@ -71,6 +71,8 @@ if sys.argv[1] == "win":
         "widgets.py",
         "split.py",
         "rule_ui.py",
+        "payroll.py",
+        "payroll_ui.py",
         "workbooks.py",
         "template_xml.py",
         "updates.py",

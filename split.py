@@ -15,6 +15,7 @@ import workbooks as wb
 from rule_ui import Rules
 from widgets import (
     GREEN,
+    SavedMonthPicker,
     box,
     btn,
     cell,
@@ -26,7 +27,6 @@ from widgets import (
     icon,
     label,
     line,
-    month,
     page,
     select_all,
     spin,
@@ -59,8 +59,13 @@ class Split(QWidget):
         self.app = app
         self.groups = []
         self.snapshot = None
-        head = label("拆表", "title")
-        self.date = month(compact=True)
+        head = label("薪酬拆表", "title")
+        self.date = SavedMonthPicker()
+        self.month_hint = label("", "note")
+        self.preview_button = btn("预览拆分", self.preview)
+        self.open_button = btn(
+            "打开输出目录", lambda: self.dest.open_selected(), "", "folder-open"
+        )
         self.src = edit(hint="请选择原始工资表")
         self.pw = edit(str(QDate.currentDate().year()), hint="打开密码", secret=True)
         self.pw.setMaximumWidth(165)
@@ -135,7 +140,7 @@ class Split(QWidget):
         self.advanced_button = btn("高级设置  ›", self.advanced, "link")
         opts = form(
             [
-                ("工资月份", self.date),
+                ("薪酬月份", box(self.date, self.month_hint, None)),
                 (
                     "原始工资表",
                     box((self.src, 1), self.pw, chooser(self.src, can_open=True)),
@@ -164,15 +169,10 @@ class Split(QWidget):
             (
                 page(
                     content,
-                    btn(
-                        "打开输出目录",
-                        self.dest.open_selected,
-                        "",
-                        "folder-open",
-                    ),
+                    self.open_button,
                     self.to_mail,
                     None,
-                    btn("预览拆分", self.preview),
+                    self.preview_button,
                     self.runbtn,
                 ),
                 1,
@@ -183,9 +183,11 @@ class Split(QWidget):
         self.pages.addWidget(main)
         for w in (self.src, self.tmpl, self.dest, self.pw, self.outpw):
             w.textChanged.connect(self.invalidate)
-        self.date.dateChanged.connect(self.invalidate)
+        self.date.currentIndexChanged.connect(self.invalidate)
         self.src.textChanged.connect(self.reset_destination)
-        self.date.dateChanged.connect(self.reset_destination)
+        self.date.currentIndexChanged.connect(self.reset_destination)
+        self.app.payroll.month_saved.connect(self.refresh_months)
+        self.refresh_months()
         self.dest.editingFinished.connect(self.fill_empty_destination)
         for w in (self.enc, self.same):
             w.toggled.connect(self.invalidate)
@@ -198,12 +200,23 @@ class Split(QWidget):
                 self.tmpl.setText(str(folder / "template.xlsx"))
                 self.src.setText(str(folder / "工资表.xlsx"))
 
-    def default_destination(self, date=None):
+    def refresh_months(self, preferred=None):
+        if self.date.refresh(self.app.payroll.months, preferred):
+            self.invalidate()
+            self.reset_destination()
+        available = bool(self.date.count())
+        self.month_hint.setText(
+            "" if available else "请先在「薪酬核算 → 公式配置」保存今年的薪酬月份"
+        )
+        for button in (self.preview_button, self.refresh_button, self.open_button):
+            button.setEnabled(available)
+
+    def default_destination(self):
         source = self.src.text().strip()
-        if not source:
+        if not source or not self.date.date().isValid():
             return ""
         folder = Path(source).expanduser().absolute().parent
-        return str(folder / (date or self.date.date()).toString("yyyyMM"))
+        return str(folder / self.date.date().toString("yyyyMM"))
 
     def reset_destination(self):
         self.dest.setText(self.default_destination())
@@ -232,7 +245,7 @@ class Split(QWidget):
     def rule_changed(self):
         self.method.setToolTip(self.method.currentText())
         self.invalidate()
-        if self.src.text() and self.tmpl.text():
+        if self.date.currentData() and self.src.text() and self.tmpl.text():
             self.preview()
 
     def cfg(self):
@@ -408,6 +421,9 @@ class Split(QWidget):
         self.runbtn.setEnabled(bool(n))
 
     def preview(self, *, refresh=False):
+        if self.date.date().year() != QDate.currentDate().year():
+            self.refresh_months()
+            return warn(self, "请选择今年已保存公式的薪酬月份")
         selections = {}
         if refresh:
             selections = {
@@ -486,6 +502,9 @@ class Split(QWidget):
         )
 
     def execute(self):
+        if self.date.date().year() != QDate.currentDate().year():
+            self.refresh_months()
+            return warn(self, "请选择今年已保存公式的薪酬月份并重新预览")
         cfg = self.cfg()
         ids = checked(self.grid)
         if not ids or cfg != self.snapshot:

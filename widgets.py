@@ -1,7 +1,7 @@
 from pathlib import Path
 
 import qtawesome as qa
-from PySide6.QtCore import QDate, QPoint, Qt, QThread, QUrl, Signal
+from PySide6.QtCore import QDate, QPoint, QSignalBlocker, Qt, QThread, QUrl, Signal
 from PySide6.QtGui import (
     QColor,
     QDesktopServices,
@@ -354,6 +354,41 @@ class MonthPicker(QComboBox):
     def choose(self, number):
         self.popup.close()
         self.setDate(QDate(self.year, number, 1))
+
+
+class SavedMonthPicker(QComboBox):
+    """Only months with saved payroll formulas in the local calendar year."""
+
+    def __init__(self):
+        super().__init__()
+        self.setAccessibleName("薪酬月份")
+        self.setFixedWidth(self.fontMetrics().horizontalAdvance("月" * 10) + 40)
+        self.setPlaceholderText("暂无可选月份")
+        self.setStyleSheet("QComboBox { combobox-popup: 0; }")
+
+    def refresh(self, months, preferred=None):
+        year = QDate.currentDate().year()
+        keys = [
+            f"{year}-{m:02d}" for m in range(12, 0, -1) if f"{year}-{m:02d}" in months
+        ]
+        previous = self.currentData()
+        selected = preferred if preferred in keys else previous
+        with QSignalBlocker(self):
+            self.clear()
+            for key in keys:
+                self.addItem(
+                    QDate.fromString(key, "yyyy-MM").toString("yyyy年M月"), key
+                )
+            if keys:
+                self.setCurrentIndex(keys.index(selected) if selected in keys else 0)
+        self.setEnabled(bool(keys))
+        return previous != self.currentData()
+
+    def date(self):
+        return QDate.fromString(self.currentData() or "", "yyyy-MM")
+
+    def text(self):
+        return self.currentText()
 
 
 def month(*, compact=False):

@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QDate, Qt
 from PySide6.QtWidgets import QCheckBox, QVBoxLayout, QWidget
 
 import workbooks as wb
@@ -153,7 +153,11 @@ class Rules(QWidget):
                     }
                     branch = {"when": test, "value": v, "columns": cols}
                     values = wb.rule_variables(
-                        rule, branch, parts, self.split.date.text()
+                        rule,
+                        branch,
+                        parts,
+                        self.split.date.text()
+                        or QDate.currentDate().toString("yyyy年M月"),
                     )
                     preview.setText(
                         "文件名预览  " + wb.filename(custom.text().strip(), values)
@@ -259,7 +263,11 @@ class Rules(QWidget):
                 for n, branch in enumerate(rule["cases"], 1):
                     sample = [f"示例{j + 1}" for j in range(len(branch["columns"]))]
                     variables = wb.rule_variables(
-                        rule, branch, sample, self.split.date.text()
+                        rule,
+                        branch,
+                        sample,
+                        self.split.date.text()
+                        or QDate.currentDate().toString("yyyy年M月"),
                     )
                     try:
                         wb.filename(branch["pattern"], variables)

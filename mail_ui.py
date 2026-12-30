@@ -38,6 +38,7 @@ from mail import (
 from widgets import (
     BLUE,
     GREEN,
+    SavedMonthPicker,
     box,
     btn,
     cell,
@@ -50,7 +51,6 @@ from widgets import (
     icon,
     label,
     line,
-    month,
     open_path,
     page,
     select_all,
@@ -150,6 +150,7 @@ class Mail(QWidget):
         self.tabs.currentChanged.connect(self.tab_changed)
         main = stack(header, (self.tabs, 1), gap=2)
         QVBoxLayout(self).addWidget(main)
+        self.app.payroll.month_saved.connect(self.refresh_months)
         self.load_cfg(self.db.get("mail", {}))
         self.refresh_accounts()
         self.account.setCurrentText(self.db.get("account", ""))
@@ -238,11 +239,12 @@ class Mail(QWidget):
             self.app.work("正在检测本地 Outlook", scan, done)
 
     def contact_page(self):
-        self.date = month(compact=True)
+        self.date = SavedMonthPicker()
+        self.month_hint = label("", "note", True)
         self.contact_file = self.app.workspace_contacts
         self.contact_error = ""
         self.contact_file.textChanged.connect(self.refresh_contacts)
-        self.date.dateChanged.connect(self.month_change)
+        self.date.currentIndexChanged.connect(self.month_change)
         self.match_label = label("请添加收件人", "note", True)
         self.extras = btn("", self.show_extras, "link")
         self.contacts = table(
@@ -251,7 +253,7 @@ class Mail(QWidget):
         self.contacts.setMinimumHeight(205)
         self.contacts.cellDoubleClicked.connect(lambda r, c: self.contact_edit(r))
         self.contacts.horizontalHeader().setMinimumSectionSize(68)
-        form1 = form([("工资月份", self.date)])
+        form1 = form([("薪酬月份", box(self.date, self.month_hint, None))])
         self.refresh_button = btn(
             "刷新", self.refresh_contacts, tip="重新读取收件人配置并匹配附件"
         )
@@ -267,7 +269,22 @@ class Mail(QWidget):
             btn("下一步：邮件内容  ›", lambda: self.tabs.setCurrentIndex(1), "primary"),
         )
 
+    def refresh_months(self, preferred=None):
+        months = self.app.payroll.months
+        changed = self.date.refresh(months, preferred)
+        send_changed = self.send_month.refresh(months, preferred)
+        self.month_hint.setText(
+            ""
+            if self.date.count()
+            else "请先在「薪酬核算 → 公式配置」保存今年的薪酬月份"
+        )
+        if changed:
+            self.month_change()
+        elif send_changed:
+            self.populate(month=self.send_month.text())
+
     def sync_output(self):
+        self.refresh_months()
         split = self.app.split
         generated = getattr(split, "generated", None)
         if generated and generated is not getattr(self, "last_generated", None):
@@ -275,24 +292,24 @@ class Mail(QWidget):
         elif self.last_split != split.date.text():
             self.last_split = split.date.text()
             self.tabs.setCurrentIndex(0)
-            self.date.setDate(split.date.date())
+            self.date.setCurrentText(split.date.text())
             self.match()
         elif self.tabs.currentIndex() == 0:
             self.match()
 
     def month_change(self):
         self.batch_orgs = None
+        if self.tabs.currentIndex() == 2:
+            self.tabs.setCurrentIndex(0)
         self.match()
-        if hasattr(self, "deadline"):
-            self.deadline.setDate(
-                self.date.date().addDays(1 - self.date.date().day()).addDays(26)
-            )
-            self.populate()
+        if self.date.currentData():
+            self.deadline.setDate(self.date.date().addDays(26))
+        self.populate()
 
     def use_split(self, cfg, generated):
         self.last_generated = generated
         self.last_split = cfg["month"]
-        self.date.setDate(self.app.split.date.date())
+        self.date.setCurrentText(cfg["month"])
         self.batch_orgs = set(generated)
         self.tabs.setCurrentIndex(0)
         self.match()
@@ -350,7 +367,9 @@ class Mail(QWidget):
         dialog(self, "未分配附件 · 不会创建草稿", listing, "关闭", 650)
 
     def match(self):
-        outputs = self.db.split_results(self.date.text())
+        outputs = (
+            self.db.split_results(self.date.text()) if self.date.currentData() else {}
+        )
         if self.batch_orgs is not None:
             outputs = {
                 org: record for org, record in outputs.items() if org in self.batch_orgs
@@ -542,7 +561,13 @@ class Mail(QWidget):
 
     def variables(self):
         return (
-            wb.months(self.date.text())
+            (
+                wb.months(self.date.text())
+                if self.date.currentData()
+                else dict.fromkeys(
+                    ["年月", "年份", "月份", "月度绩效月份", "季度绩效周期"], ""
+                )
+            )
             | self.custom
             | {
                 "审核截止时间": self.deadline.dateTime().toString("yyyy年M月d日 HH:mm"),
@@ -635,9 +660,7 @@ class Mail(QWidget):
         self.load_template(cfg)
         self.last_split = self.app.split.date.text()
         saved_month = QDate.fromString(cfg.get("month", "") + "1日", "yyyy年M月d日")
-        if saved_month.isValid():
-            with QSignalBlocker(self.date):
-                self.date.setDate(saved_month)
+        self.refresh_months(saved_month.toString("yyyy-MM"))
         with QSignalBlocker(self.contact_file):
             self.contact_file.setText(cfg.get("contact_file", ""))
         if self.contact_file.text().strip():
@@ -796,6 +819,10 @@ class Mail(QWidget):
         self.display(-1)
         self.update_count()
         self.blocked.clear()
+        if not self.date.currentData():
+            self.blocked.setText(self.month_hint.text())
+            self.blocked.show()
+            return
         pairs = [(row[:], f) for row, (f, _) in zip(self.rows, self.matches) if f]
         bad = len(self.rows) - len(pairs)
         self.blocked.setVisible(bad > 0)
@@ -928,8 +955,8 @@ class Mail(QWidget):
         self.filter.setMinimumWidth(120)
         self.search = edit(hint="搜索组织或收件人")
         self.search.setMaximumWidth(200)
-        self.send_month = month()
-        self.send_month.dateChanged.connect(self.send_month_changed)
+        self.send_month = SavedMonthPicker()
+        self.send_month.currentIndexChanged.connect(self.send_month_changed)
         self.send_month.setToolTip("查看此月份的发送记录")
         self.outbox = table(
             ["", "组织名称", "收件人 / 抄送人", "附件", "状态", "操作"],
@@ -957,7 +984,7 @@ class Mail(QWidget):
         self.search.textChanged.connect(self.apply_filter)
         content = stack(
             box(
-                label("发送列表", "heading"),
+                label("薪酬月份"),
                 self.send_month,
                 self.number,
                 self.only_current,
@@ -987,11 +1014,15 @@ class Mail(QWidget):
     def populate(self, focus=None, month=None):
         if not month:
             with QSignalBlocker(self.send_month):
-                self.send_month.setDate(self.date.date())
-        self.entries = self.db.drafts(
-            self.mode,
-            self.account.currentText(),
-            self.send_month.text(),
+                self.send_month.setCurrentText(self.date.text())
+        self.entries = (
+            self.db.drafts(
+                self.mode,
+                self.account.currentText(),
+                self.send_month.text(),
+            )
+            if self.send_month.currentData()
+            else []
         )
         if focus is not None:
             self.current_keys = set(focus)
@@ -1055,6 +1086,8 @@ class Mail(QWidget):
             if self.entries
             else "本月暂无记录。请先连接账户，并在「预览与创建」生成草稿。"
         )
+        if not self.send_month.count():
+            self.hint.setText(self.month_hint.text())
         self.apply_filter()
         if focus:
             first = next(

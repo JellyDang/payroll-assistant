@@ -89,6 +89,18 @@ def sample(tmp_path):
     }
 
 
+def configured_store(path):
+    from PySide6.QtCore import QDate
+
+    from payroll import DEFAULT
+
+    db = mail.Store(path)
+    year = QDate.currentDate().year()
+    keys = [f"{year}-01", f"{year}-12"]
+    db.put("payroll", {"latest":keys[-1], "months":{k:{**DEFAULT,"month":k} for k in keys}})
+    return db
+
+
 def test_first_sheets_and_template_password(qt, tmp_path, sample, monkeypatch):
     for key, password in [("input", "demo"), ("template", "tpl-secret")]:
         path = Path(sample[key])
@@ -96,7 +108,7 @@ def test_first_sheets_and_template_password(qt, tmp_path, sample, monkeypatch):
         book.create_sheet("第二张")
         book.active = 1
         path.write_bytes(wb.encode(book, password))
-    w = app.Main(mail.Store(tmp_path / "db"))
+    w = app.Main(configured_store(tmp_path / "db"))
     s = w.split
     s.restore(sample | {"sheet": "第二张", "tsheet": "第二张"})
     assert not {"sheet", "tsheet"} & s.cfg().keys()
@@ -273,7 +285,7 @@ def test_uncertain(tmp_path):
 
 
 def test_ui(qt, tmp_path, sample, monkeypatch):
-    w = app.Main(mail.Store(tmp_path / "db"))
+    w = app.Main(configured_store(tmp_path / "db"))
     w.show()
     assert w.db.sending_enabled
     errors = []
@@ -397,6 +409,10 @@ def test_ui(qt, tmp_path, sample, monkeypatch):
     m.outbox.item(0, 0).setCheckState(Qt.Checked)
     m.outbox.item(1, 0).setCheckState(Qt.Checked)
     snap("send")
+    m.send_month.setCurrentIndex(1)
+    assert not m.entries and not m.outbox.rowCount()
+    m.send_month.setCurrentIndex(0)
+    assert len(m.entries) == 4 and checked(m.outbox) == []
     monkeypatch.setattr(mail_ui, "dialog", lambda *args, **kwargs: False)
     m.send([0, 1], check_only=True)
     wait()
@@ -511,15 +527,15 @@ def test_shared_attachment(tmp_path):
 def test_settings_saved_without_passwords(qt, tmp_path):
     from PySide6.QtCore import QDate
 
-    db = mail.Store(tmp_path / "data.db")
+    db = configured_store(tmp_path / "data.db")
     w = app.Main(db)
     today = QDate.currentDate()
     assert w.split.pw.text() == str(today.year())
     w.split.pw.clear()
-    w.split.date.setDate(today.addYears(-1))
+    w.split.date.setCurrentIndex(1)
     assert not w.split.pw.text()
     w.split.pw.setText("secret-SOURCE")
-    w.split.date.setDate(today.addYears(1))
+    w.split.date.setCurrentIndex(0)
     assert w.split.pw.text() == "secret-SOURCE"
     w.split.outpw.setText("secret-DST")
     w.mail.attachment_pw = "secret-ATTACH"
@@ -543,19 +559,18 @@ def test_month_only_picker(qt, tmp_path):
 
     window = app.Main(mail.Store(tmp_path / "months.db"))
     window.show()
+    window.payroll.action.click()
     try:
         for page, tab, picker, width in [
-            (0, 0, window.split.date, 1440),
-            (1, 0, window.mail.date, 1024),
-            (1, 3, window.mail.send_month, 860),
+            (5, 0, window.payroll.pay_month, 1440),
+            (5, 0, window.payroll.pay_month, 1024),
+            (5, 0, window.payroll.pay_month, 860),
         ]:
             window.resize(width, 640)
             window.show_page(page)
             window.mail.tabs.setCurrentIndex(tab)
             picker.setDate(QDate(2026, 12, 28))
             qt.processEvents()
-            if picker is window.mail.date:
-                assert picker.width() == window.split.date.width()
             changes = []
             picker.dateChanged.connect(changes.append)
             QTest.mouseClick(picker, Qt.LeftButton)
@@ -578,7 +593,6 @@ def test_month_only_picker(qt, tmp_path):
             assert not picker.popup.isVisible()
             assert picker.text() == "2027年2月"
         assert window.mail.deadline.calendarPopup()
-        assert window.mail.deadline.date() == QDate(2027, 2, 27)
     finally:
         window.close()
 
@@ -713,7 +727,7 @@ def test_split_open_paths(qt, tmp_path, monkeypatch):
         lambda url: opened.append(url.toLocalFile()) or True,
     )
     monkeypatch.setattr(widgets, "warn", lambda parent, text: errors.append(text))
-    w = app.Main(mail.Store(tmp_path / "open.db"))
+    w = app.Main(configured_store(tmp_path / "open.db"))
     w.show()
     w.resize(860, 600)
     qt.processEvents()
@@ -747,23 +761,26 @@ def test_split_open_paths(qt, tmp_path, monkeypatch):
 def test_month_destination(qt, tmp_path, sample):
     from PySide6.QtCore import QDate
 
-    w = app.Main(mail.Store(tmp_path / "monthly.db"))
+    w = app.Main(configured_store(tmp_path / "monthly.db"))
     s = w.split
-    s.date.setDate(QDate(2026, 12, 1))
+    year = QDate.currentDate().year()
+    assert not s.date.isEditable()
+    assert s.date.currentText() == f"{year}年12月"
     s.restore(sample | {"dest": str(tmp_path / "output")})
-    assert s.dest.text() == str(tmp_path / "202612")
-    assert not (tmp_path / "202612").exists()
-    s.date.setDate(QDate(2027, 1, 1))
-    assert s.dest.text() == str(tmp_path / "202701")
+    assert s.dest.text() == str(tmp_path / f"{year}12")
+    assert not (tmp_path / f"{year}12").exists()
+    s.date.setCurrentIndex(1)
+    assert s.cfg()["month"] == f"{year}年1月"
+    assert s.dest.text() == str(tmp_path / f"{year}01")
     s.src.setText(str(tmp_path / "测算" / "工资表.xlsx"))
-    assert s.dest.text() == str(tmp_path / "测算" / "202701")
+    assert s.dest.text() == str(tmp_path / "测算" / f"{year}01")
     s.dest.setText(str(tmp_path / "指定目录"))
     cfg = s.cfg()
     s.restore(cfg)
     assert s.dest.text() == str(tmp_path / "指定目录")
     s.dest.clear()
     s.dest.editingFinished.emit()
-    assert s.dest.text() == str(tmp_path / "测算" / "202701")
+    assert s.dest.text() == str(tmp_path / "测算" / f"{year}01")
     s.src.clear()
     assert not s.dest.text()
     w.close()
@@ -773,7 +790,8 @@ def test_mail_split_results(qt, tmp_path):
     from PySide6.QtCore import QDate
     from PySide6.QtWidgets import QLabel
 
-    db = mail.Store(tmp_path / "monthly-mail.db")
+    year = QDate.currentDate().year()
+    db = configured_store(tmp_path / "monthly-mail.db")
     w = app.Main(db)
     m = w.mail
     m.rows = [
@@ -785,7 +803,7 @@ def test_mail_split_results(qt, tmp_path):
     ]
     for path, month, org in zip(
         files,
-        ["2026年12月", "2026年12月", "2027年1月"],
+        [f"{year}年12月", f"{year}年12月", f"{year}年1月"],
         ["中心-部门", "东区", "中心-部门"],
     ):
         path.write_bytes(path.name.encode())
@@ -795,14 +813,15 @@ def test_mail_split_results(qt, tmp_path):
         f.text() for f in m.tabs.widget(0).findChildren(QLabel)
     }
     assert not {"pattern", "folder", "manual_folder"} & m.cfg().keys()
-    m.date.setDate(QDate(2026, 12, 1))
+    m.date.setCurrentIndex(0)
     m.match()
     assert [f for f, _ in m.matches] == files[:2]
-    m.date.setDate(QDate(2027, 1, 1))
+    m.date.setCurrentIndex(1)
+    assert m.deadline.date() == QDate(year, 1, 27)
+    assert m.send_month.currentData() == m.date.currentData()
     assert [f for f, _ in m.matches] == [files[2], None]
-    m.date.setDate(QDate(2027, 2, 1))
-    assert not any(f for f, _ in m.matches)
-    m.date.setDate(QDate(2026, 12, 1))
+    assert m.date.findData(f"{year}-02") == -1
+    m.date.setCurrentIndex(0)
     w.close()
     w = app.Main(mail.Store(tmp_path / "monthly-mail.db"))
     w.show_page(1)
@@ -838,7 +857,7 @@ def test_legacy_results(tmp_path):
 def test_recipient_file_refresh(qt, tmp_path, monkeypatch):
     from PySide6.QtWidgets import QFileDialog, QPushButton
 
-    db = mail.Store(tmp_path / "address.db")
+    db = configured_store(tmp_path / "address.db")
     w = app.Main(db)
     w.show()
     w.show_page(1)
@@ -925,7 +944,7 @@ def test_variable_button_anchor(qt, tmp_path, monkeypatch):
 
 
 def test_only_center_department(sample, qt, tmp_path):
-    w = app.Main(mail.Store(tmp_path / "db"))
+    w = app.Main(configured_store(tmp_path / "db"))
     s = w.split
     s.restore(sample | {"custom_columns": "D"})
     w.show()
@@ -1303,3 +1322,131 @@ def test_workspace_folder(qt, tmp_path, monkeypatch):
     assert reopened.workspace_template.text() == str(template)
     assert reopened.workspace_contacts.text() == str(contacts)
     reopened.close()
+
+
+def test_payroll_page(qt, tmp_path, monkeypatch):
+    db = mail.Store(tmp_path / "test.sqlite")
+    w = app.Main(db)
+    w.show_page(5)
+    p = w.payroll
+    assert w.pages.currentWidget() is p
+    assert not p.pay_month.isEnabled()
+    assert p.pay_month.width() == w.split.date.width()
+    selected_month = p.pay_month.date().addMonths(-1 if p.pay_month.date().month()==12 else 1)
+    assert p.last_saved.text() == "最后保存时间：暂无记录"
+    assert p.action.text() == "编辑" and not p.add_org.isEnabled()
+    assert all(not field.isEnabled() for field in p.fields)
+    p.action.click()
+    assert p.action.text() == "保存" and p.add_org.isEnabled()
+    assert p.pay_month.isEnabled()
+    p.pay_month.setDate(selected_month)
+    assert p.state.text() == "配置尚未保存"
+    assert all(field.isEnabled() for field in p.fields)
+    monkeypatch.setattr("payroll_ui.warn", lambda *_: None)
+    p.days.setText("0")
+    p.action.click()
+    assert p.days.isEnabled() and db.get("payroll") is None
+    p.days.setText("20")
+    assert p.quarter.text() == "70" and not p.quarter.isReadOnly()
+    p.monthly.setText("60")
+    assert p.quarter.text() == "40"
+    p.quarter.setText("100")
+    assert p.monthly.text() == "0"
+    p.quarter.setText("101")
+    assert not p.monthly.text()
+    p.quarter.setText("20.5")
+    assert p.monthly.text() == "79.5"
+    p.quarter.setText("20")
+    assert p.monthly.text() == "80"
+    p.rules = [["A", "B", "50"]]
+    p.refresh()
+    p.action.click()
+    stamp = db.get("payroll")["months"][selected_month.toString("yyyy-MM")]["saved_at"]
+    assert len(stamp) == 19 and p.last_saved.text() == f"最后保存时间：{stamp}"
+    assert p.action.text() == "编辑" and not p.grid.cellWidget(0, 4).isEnabled()
+    assert all(not field.isEnabled() for field in p.fields)
+    p.grid.cellDoubleClicked.emit(0, 0)
+    p.remove(0)
+    assert len(p.rules) == 1
+    p.action.click()
+    p.days.setText("0")
+    p.action.click()
+    assert p.last_saved.text().endswith(stamp) and p.editing
+    p.days.setText("18")
+    p.pay_month.setDate(selected_month.addMonths(1))
+    p.last_saved.clear()
+    p.load()
+    assert p.last_saved.text().endswith(stamp)
+    assert not p.pay_month.isEnabled() and p.pay_month.date() == selected_month
+    assert p.days.text() == "20" and p.quarter.text() == "20" and p.monthly.text() == "80"
+    p.inputs = [("01", "Test", "A", "B", 100, 10, 20, None, True, 10)]
+    p.compute()
+    assert p.results.item(0, 9).text() == "58.00"
+    p.action.click()
+    assert p.grid.cellWidget(0, 4).isEnabled()
+    p.remove(0)
+    p.compute()
+    assert p.results.item(0, 9).text() == "58.00"
+    p.action.click()
+    assert p.results.rowCount() == 0
+    p.compute()
+    assert p.results.item(0, 9).text() == "56.00"
+    p.file.setText("other.xlsx")
+    assert not p.inputs and p.results.rowCount() == 0
+    w.close()
+
+
+def test_preview_months(qt, tmp_path):
+    from PySide6.QtCore import QDate
+
+    from payroll import DEFAULT
+
+    db = mail.Store(tmp_path / "months.sqlite")
+    w = app.Main(db)
+    p = w.payroll
+    picker = p.preview_month
+    assert not w.split.date.isEnabled() and not w.split.preview_button.isEnabled()
+    assert not w.mail.date.isEnabled() and not w.mail.send_month.isEnabled()
+    assert not w.mail.entries and w.mail.month_hint.text()
+    assert not w.split.dest.text()
+    assert not picker.isEditable() and not picker.isEnabled()
+    assert all(not b.isEnabled() for b in p.preview_actions)
+    year = QDate.currentDate().year()
+    db.put("payroll", {**DEFAULT, "month": f"{year}-03"})
+    p.load()
+    assert picker.currentData() == f"{year}-03"
+    for y, m in [(year-1, 12), (year, 11), (year+1, 1), (year, 7)]:
+        p.action.click()
+        p.pay_month.setDate(QDate(y, m, 1))
+        p.formulas["V"][0].setText(f"T+{m}")
+        p.action.click()
+    w.close()
+    w = app.Main(db)
+    p = w.payroll
+    p.tabs.setCurrentIndex(1)
+    picker = p.preview_month
+    assert [picker.itemData(i) for i in range(picker.count())] == [
+        f"{year}-11", f"{year}-07", f"{year}-03"
+    ]
+    assert picker.currentIndex() == 0
+    for field in (w.mail.date, w.mail.send_month):
+        assert not field.isEditable() and field.width() == picker.width()
+        assert [field.itemData(i) for i in range(field.count())] == [
+            f"{year}-11", f"{year}-07", f"{year}-03"
+        ]
+    w.show_page(0)
+    assert w.split.preview_button.isEnabled()
+    assert [w.split.date.itemData(i) for i in range(w.split.date.count())] == [
+        f"{year}-11", f"{year}-07", f"{year}-03"
+    ]
+    w.show_page(5)
+    for i, amount in enumerate(["111.00", "107.00", "100.00"]):
+        picker.setCurrentIndex(i)
+        assert p.results.rowCount() == 0 and not p.inputs
+        p.inputs = [("01", "Test", "A", "B", 100, 0, 0, 0, False, None)]
+        p.compute()
+        assert p.results.item(0, 9).text() == amount
+    p.action.click()
+    p.pay_month.setDate(QDate(year, 11, 1))
+    assert p.formulas["V"][0].text() == "T+11"
+    w.close()

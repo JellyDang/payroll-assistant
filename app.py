@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
 import updates
 from mail import GRAPH, LOCAL, Store
 from mail_ui import Mail
+from payroll_ui import Payroll
 from split import Split
 from widgets import (
     BLUE,
@@ -61,8 +62,22 @@ class Main(QMainWindow):
         mark = logo_pixmap(80)
         mark.setDevicePixelRatio(2)
         self.mark.setPixmap(mark)
-        self.links = ["拆表", "邮件发送", "执行记录", "系统设置", "工作空间"]
-        self.glyphs = ["table", "envelope", "clipboard-list", "cog", "folder-open"]
+        self.links = [
+            "薪酬拆表",
+            "邮件发送",
+            "执行记录",
+            "系统设置",
+            "工作空间",
+            "薪酬核算",
+        ]
+        self.glyphs = [
+            "table",
+            "envelope",
+            "clipboard-list",
+            "cog",
+            "folder-open",
+            "calculator",
+        ]
         for i, title in enumerate(self.links):
             b = btn(title, lambda n=i: self.show_page(n), "nav", tip=title)
             b.setIconSize(QSize(19, 19))
@@ -75,11 +90,12 @@ class Main(QMainWindow):
         nav.setSpacing(8)
         nav.addWidget(box(self.mark, self.brand, None, margins=(4, 0, 0, 0)))
         nav.addSpacing(17)
-        for i in (4, 0, 1, 2):
+        for i in (4, 5, 0, 1, 2):
             nav.addWidget(self.nav.button(i))
         nav.addStretch()
         nav.addWidget(self.nav.button(3))
         workspace = self.workspace_page()
+        self.payroll = Payroll(self)
         self.split = Split(self)
         self.mail = Mail(self)
         for w in [
@@ -88,6 +104,7 @@ class Main(QMainWindow):
             self.history_page(),
             self.settings_page(),
             workspace,
+            self.payroll,
         ]:
             self.pages.addWidget(w)
         self.setCentralWidget(box(self.side, (self.pages, 1), gap=8))
@@ -122,6 +139,8 @@ class Main(QMainWindow):
         self.pages.setCurrentIndex(i)
         for j, g in enumerate(self.glyphs):
             self.nav.button(j).setIcon(icon(g, BLUE if i == j else INK))
+        if i == 0:
+            self.split.refresh_months()
         if i == 1:
             self.mail.sync_output()
         if i == 2:
