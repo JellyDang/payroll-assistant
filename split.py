@@ -66,10 +66,12 @@ class Split(QWidget):
         self.open_button = btn(
             "打开输出目录", lambda: self.dest.open_selected(), "", "folder-open"
         )
-        self.src = edit(hint="请选择原始工资表")
+        self.auto_result = None
+        self.src = edit(hint="暂无核算结果，可手动选择工资表")
         self.pw = edit(str(QDate.currentDate().year()), hint="打开密码", secret=True)
         self.pw.setMaximumWidth(165)
-        self.tmpl = app.workspace_template
+        self.tmpl = edit(hint="选择或拖入拆表模版（.xlsx）")
+        self.tmpl.setReadOnly(True)
         self.dest = edit()
         self.dest.directory = True
         self.dest.setParent(self)
@@ -142,8 +144,15 @@ class Split(QWidget):
             [
                 ("薪酬月份", box(self.date, self.month_hint, None)),
                 (
-                    "原始工资表",
+                    "工资表",
                     box((self.src, 1), self.pw, chooser(self.src, can_open=True)),
+                ),
+                (
+                    "拆表模版",
+                    box(
+                        (self.tmpl, 1),
+                        chooser(self.tmpl, can_open=True, workspace=app.workspace),
+                    ),
                 ),
                 ("拆分方式", box((self.method, 1), self.advanced_button, None)),
             ]
@@ -185,29 +194,71 @@ class Split(QWidget):
             w.textChanged.connect(self.invalidate)
         self.date.currentIndexChanged.connect(self.invalidate)
         self.src.textChanged.connect(self.reset_destination)
-        self.date.currentIndexChanged.connect(self.reset_destination)
+        self.src.textChanged.connect(self.source_changed)
+        self.date.currentIndexChanged.connect(self.load_result)
+        self.app.payroll.result_changed.connect(self.result_changed)
+        self.app.workspace.textChanged.connect(self.load_result)
         self.app.payroll.month_saved.connect(self.refresh_months)
-        self.refresh_months()
         self.dest.editingFinished.connect(self.fill_empty_destination)
         for w in (self.enc, self.same):
             w.toggled.connect(self.invalidate)
         cfg = app.db.get("split", {})
         if cfg:
-            self.restore(cfg)
+            self.restore(cfg | {"input": "", "custom_dest": False})
         else:
             folder = Path(__file__).resolve().parent.parent / "config"
             if (folder / "template.xlsx").exists():
                 self.tmpl.setText(str(folder / "template.xlsx"))
-                self.src.setText(str(folder / "工资表.xlsx"))
+        self.refresh_months()
+
+    def result_changed(self, key):
+        if self.date.currentData() == key:
+            self.load_result()
+
+    def load_result(self):
+        key = self.date.currentData()
+        record_key = self.app.payroll.result_key(key)
+        result = self.app.db.get(record_key) if key else None
+        self.invalidate()
+        was_auto = self.using_result()
+        self.auto_result = result
+        exists = result and Path(result["path"]).is_file()
+        self.src.setText(result["path"] if exists else "")
+        if exists or was_auto:
+            self.pw.setText(
+                self.app.payroll.result_passwords.get(
+                    record_key, str(QDate.currentDate().year())
+                )
+            )
+        self.reset_destination()
+        self.source_changed()
+
+    def source_changed(self):
+        if self.date.currentData():
+            hint = ""
+            if self.using_result():
+                hint = "已加载核算结果"
+            elif self.auto_result and not self.src.text():
+                hint = "核算结果文件不存在，请重新确认"
+            self.month_hint.setText(hint)
+        else:
+            self.month_hint.setText("请先在「薪酬核算 → 高级配置」保存今年的薪酬月份")
+
+    def using_result(self):
+        return bool(
+            self.auto_result and self.src.text().strip() == self.auto_result["path"]
+        )
 
     def refresh_months(self, preferred=None):
-        if self.date.refresh(self.app.payroll.months, preferred):
-            self.invalidate()
-            self.reset_destination()
+        changed = self.date.refresh(self.app.payroll.months, preferred)
+        if changed or (
+            self.auto_result
+            and (not self.src.text() or self.using_result())
+            and Path(self.auto_result["path"]).is_file() != self.using_result()
+        ):
+            self.load_result()
         available = bool(self.date.count())
-        self.month_hint.setText(
-            "" if available else "请先在「薪酬核算 → 公式配置」保存今年的薪酬月份"
-        )
+        self.source_changed()
         for button in (self.preview_button, self.refresh_button, self.open_button):
             button.setEnabled(available)
 
@@ -432,8 +483,13 @@ class Split(QWidget):
             }
         self.invalidate()
         cfg = self.cfg()
+        if self.using_result() and not Path(cfg["input"]).is_file():
+            self.load_result()
+            return warn(self, "核算结果文件不存在，请重新确认。")
+        if not cfg["input"]:
+            return warn(self, "该月暂无核算结果，请先核算或手动选择工资表。")
         if not Path(cfg["template"]).is_file():
-            return warn(self, "请先在「工作空间」选择有效的工资表模板。")
+            return warn(self, "请选择有效的拆表模版。")
         pw = self.pw.text()
         tpw = None
 
@@ -482,10 +538,16 @@ class Split(QWidget):
             )
             self.filter()
 
+        expected = self.auto_result["sha"] if self.using_result() else None
+
+        read_cfg = cfg | {"start": self.auto_result["start"]} if expected else cfg
+
         def read(worker):
             stamp = self.files(cfg)
+            if expected and stamp[0] != expected:
+                raise ValueError("核算结果文件已变更或不存在，请重新核算。")
             try:
-                groups, raw = wb.read_groups(cfg, pw, tpw)
+                groups, raw = wb.read_groups(read_cfg, pw, tpw)
             except wb.TemplatePasswordRequired as exc:
                 return exc.with_traceback(None)
             if self.files(cfg) != stamp:

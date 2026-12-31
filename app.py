@@ -67,7 +67,6 @@ class Main(QMainWindow):
             "邮件发送",
             "执行记录",
             "系统设置",
-            "工作空间",
             "薪酬核算",
         ]
         self.glyphs = [
@@ -75,7 +74,6 @@ class Main(QMainWindow):
             "envelope",
             "clipboard-list",
             "cog",
-            "folder-open",
             "calculator",
         ]
         for i, title in enumerate(self.links):
@@ -90,11 +88,12 @@ class Main(QMainWindow):
         nav.setSpacing(8)
         nav.addWidget(box(self.mark, self.brand, None, margins=(4, 0, 0, 0)))
         nav.addSpacing(17)
-        for i in (4, 5, 0, 1, 2):
+        for i in (4, 0, 1, 2):
             nav.addWidget(self.nav.button(i))
         nav.addStretch()
         nav.addWidget(self.nav.button(3))
-        workspace = self.workspace_page()
+        self.workspace = edit(self.db.get("workspace", ""), "选择或拖入工作空间文件夹")
+        self.workspace.textChanged.connect(lambda path: self.db.put("workspace", path))
         self.payroll = Payroll(self)
         self.split = Split(self)
         self.mail = Mail(self)
@@ -103,12 +102,11 @@ class Main(QMainWindow):
             self.mail,
             self.history_page(),
             self.settings_page(),
-            workspace,
             self.payroll,
         ]:
             self.pages.addWidget(w)
         self.setCentralWidget(box(self.side, (self.pages, 1), gap=8))
-        self.show_page(0)
+        self.show_page(self.pages.indexOf(self.payroll))
         self.resize(*db.get("window", [1240, 800]))
         size = QApplication.primaryScreen().availableGeometry()
         if QApplication.platformName() != "offscreen":
@@ -148,43 +146,14 @@ class Main(QMainWindow):
         if i == 3:
             self.load_settings()
 
-    def workspace_page(self):
-        self.workspace = edit(self.db.get("workspace", ""), "选择或拖入工作空间文件夹")
-        self.workspace.textChanged.connect(lambda path: self.db.put("workspace", path))
-
-        self.workspace_template = edit(hint="选择或拖入工资表模板（.xlsx）")
-        self.workspace_contacts = edit(hint="选择或拖入收件人配置文件（.xlsx）")
-
-        def path_row(field):
-            directory = field is self.workspace
-            field.setReadOnly(True)
-            choose = chooser(
-                field,
-                directory,
-                can_open=True,
-                workspace=None if directory else self.workspace,
-            )
-            if directory:
-                choose.setText("选择文件夹")
-            choose.setFixedWidth(106)
-            row = box((field, 1), choose)
-            row.setMaximumWidth(746)
-            return row
-
-        return stack(
-            label("工作空间", "title"),
-            line(),
-            6,
-            form(
-                [
-                    ("工作空间", path_row(self.workspace)),
-                    ("模板", path_row(self.workspace_template)),
-                    ("收件人配置", path_row(self.workspace_contacts)),
-                ]
-            ),
-            None,
-            margins=(9, 8, 9, 0),
-        )
+    def workspace_row(self):
+        self.workspace.setReadOnly(True)
+        choose = chooser(self.workspace, True, can_open=True)
+        choose.setText("选择文件夹")
+        choose.setFixedWidth(106)
+        row = box((self.workspace, 1), choose)
+        row.setMaximumWidth(746)
+        return row
 
     def history_page(self):
         self.logs = table(["执行时间", "任务", "明细", "结果"], [177, 128, 0, 180])
@@ -296,6 +265,9 @@ class Main(QMainWindow):
             "版本记录", lambda: QDesktopServices.openUrl(QUrl(updates.RELEASES)), "link"
         )
         panel = stack(
+            label("工作空间", "heading"),
+            self.workspace_row(),
+            line(),
             label("Outlook 账户", "heading"),
             box((self.connection, 1), self.sending),
             box(self.connect_button, btn("断开连接", self.disconnect), (self.saved, 1)),

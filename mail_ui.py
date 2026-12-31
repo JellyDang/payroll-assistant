@@ -43,6 +43,7 @@ from widgets import (
     btn,
     cell,
     checked,
+    chooser,
     combo,
     confirm,
     dialog,
@@ -241,7 +242,8 @@ class Mail(QWidget):
     def contact_page(self):
         self.date = SavedMonthPicker()
         self.month_hint = label("", "note", True)
-        self.contact_file = self.app.workspace_contacts
+        self.contact_file = edit(hint="选择或拖入收件人配置文件（.xlsx）")
+        self.contact_file.setReadOnly(True)
         self.contact_error = ""
         self.contact_file.textChanged.connect(self.refresh_contacts)
         self.date.currentIndexChanged.connect(self.month_change)
@@ -253,7 +255,22 @@ class Mail(QWidget):
         self.contacts.setMinimumHeight(205)
         self.contacts.cellDoubleClicked.connect(lambda r, c: self.contact_edit(r))
         self.contacts.horizontalHeader().setMinimumSectionSize(68)
-        form1 = form([("薪酬月份", box(self.date, self.month_hint, None))])
+        form1 = form(
+            [
+                ("薪酬月份", box(self.date, self.month_hint, None)),
+                (
+                    "收件人配置",
+                    box(
+                        (self.contact_file, 1),
+                        chooser(
+                            self.contact_file,
+                            can_open=True,
+                            workspace=self.app.workspace,
+                        ),
+                    ),
+                ),
+            ]
+        )
         self.refresh_button = btn(
             "刷新", self.refresh_contacts, tip="重新读取收件人配置并匹配附件"
         )
@@ -276,7 +293,7 @@ class Mail(QWidget):
         self.month_hint.setText(
             ""
             if self.date.count()
-            else "请先在「薪酬核算 → 公式配置」保存今年的薪酬月份"
+            else "请先在「薪酬核算 → 高级配置」保存今年的薪酬月份"
         )
         if changed:
             self.month_change()
@@ -416,7 +433,7 @@ class Mail(QWidget):
         self.match_label.setText(
             f"{count} / {len(self.rows)} 个组织已匹配附件"
             if self.rows
-            else self.contact_error or "请在「工作空间」选择收件人配置文件"
+            else self.contact_error or "请在上方选择收件人配置文件"
         )
 
     def editor_page(self):

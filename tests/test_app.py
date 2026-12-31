@@ -559,12 +559,13 @@ def test_month_only_picker(qt, tmp_path):
 
     window = app.Main(mail.Store(tmp_path / "months.db"))
     window.show()
+    window.payroll.advanced_button.click()
     window.payroll.action.click()
     try:
         for page, tab, picker, width in [
-            (5, 0, window.payroll.pay_month, 1440),
-            (5, 0, window.payroll.pay_month, 1024),
-            (5, 0, window.payroll.pay_month, 860),
+            (4, 0, window.payroll.pay_month, 1440),
+            (4, 0, window.payroll.pay_month, 1024),
+            (4, 0, window.payroll.pay_month, 860),
         ]:
             window.resize(width, 640)
             window.show_page(page)
@@ -736,7 +737,7 @@ def test_split_open_paths(qt, tmp_path, monkeypatch):
         (s.src, "工资 表.xlsx"),
         (s.tmpl, "模板.XLSX"),
     ]:
-        w.show_page(4 if field is s.tmpl else 0)
+        w.show_page(0)
         path = tmp_path / name
         path.touch()
         field.setText(str(path))
@@ -771,6 +772,8 @@ def test_month_destination(qt, tmp_path, sample):
     assert not (tmp_path / f"{year}12").exists()
     s.date.setCurrentIndex(1)
     assert s.cfg()["month"] == f"{year}年1月"
+    assert not s.src.text() and not s.dest.text()
+    s.src.setText(sample["input"])
     assert s.dest.text() == str(tmp_path / f"{year}01")
     s.src.setText(str(tmp_path / "测算" / "工资表.xlsx"))
     assert s.dest.text() == str(tmp_path / "测算" / f"{year}01")
@@ -872,10 +875,7 @@ def test_recipient_file_refresh(qt, tmp_path, monkeypatch):
     monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: (str(path), ""))
     buttons = {b.text(): b for b in m.tabs.widget(0).findChildren(QPushButton)}
     assert not {"导入 Excel", "导出", "新增"} & buttons.keys()
-    assert "选择文件" not in buttons
-    w.show_page(4)
-    w.workspace_contacts.parentWidget().findChild(QPushButton).click()
-    w.show_page(1)
+    buttons["选择文件"].click()
     assert m.rows == rows and m.contacts.item(0, 2).text() == "cc@example.com"
     assert m.matches[0][0] and not m.unmatched
     rows[0][1] = "b@example.com"
@@ -946,6 +946,7 @@ def test_variable_button_anchor(qt, tmp_path, monkeypatch):
 def test_only_center_department(sample, qt, tmp_path):
     w = app.Main(configured_store(tmp_path / "db"))
     s = w.split
+    w.show_page(w.pages.indexOf(s))
     s.restore(sample | {"custom_columns": "D"})
     w.show()
     assert s.method.count() == 1 and s.method.currentText() == "按中心和部门"
@@ -978,6 +979,7 @@ def test_pay_columns(qt, tmp_path):
 
     w = app.Main(mail.Store(tmp_path / "db"))
     s = w.split
+    w.show_page(w.pages.indexOf(s))
     rows = [[1] + [0] * 20]
     rows[0][17] = 45
     rows[0][20] = 300
@@ -1280,9 +1282,11 @@ def test_workspace_folder(qt, tmp_path, monkeypatch):
     db = mail.Store(tmp_path / "workspace.db")
     w = app.Main(db)
     w.show()
-    w.nav.button(4).click()
+    w.nav.button(3).click()
     qt.processEvents()
     assert w.workspace.isVisible() and not w.workspace.text()
+    assert "工作空间" not in w.links
+    assert w.workspace.mapTo(w, w.workspace.rect().bottomLeft()).y() < w.connection.mapTo(w, w.connection.rect().topLeft()).y()
     assert w.nav.button(4).y() < w.nav.button(0).y()
     dest = w.split.dest.text()
     folder = tmp_path / "工资资料"
@@ -1311,25 +1315,33 @@ def test_workspace_folder(qt, tmp_path, monkeypatch):
         return str(next(selections)), ""
 
     monkeypatch.setattr(app.QFileDialog, "getOpenFileName", pick)
-    for field in (w.workspace_template, w.workspace_contacts):
+    assert not w.split.tmpl.isVisible()
+    assert not w.mail.contact_file.isVisible()
+    for index, field in [(0, w.split.tmpl), (1, w.mail.contact_file)]:
+        w.show_page(index)
+        qt.processEvents()
+        assert field.isVisible()
         field.parentWidget().findChild(QPushButton).click()
     assert w.split.tmpl.text() == str(template)
     assert w.mail.rows[0][0] == "华北"
     w.close()
     reopened = app.Main(db)
-    reopened.show_page(4)
+    reopened.show_page(3)
     assert reopened.workspace.text() == str(folder)
-    assert reopened.workspace_template.text() == str(template)
-    assert reopened.workspace_contacts.text() == str(contacts)
+    assert reopened.split.tmpl.text() == str(template)
+    assert reopened.mail.contact_file.text() == str(contacts)
     reopened.close()
 
 
 def test_payroll_page(qt, tmp_path, monkeypatch):
     db = mail.Store(tmp_path / "test.sqlite")
     w = app.Main(db)
-    w.show_page(5)
     p = w.payroll
+    assert w.nav.checkedId() == w.pages.indexOf(p)
     assert w.pages.currentWidget() is p
+    assert p.pages.currentIndex() == 0 and p.advanced_button.isEnabled()
+    p.advanced_button.click()
+    assert p.pages.currentIndex() == 1
     assert not p.pay_month.isEnabled()
     assert p.pay_month.width() == w.split.date.width()
     selected_month = p.pay_month.date().addMonths(-1 if p.pay_month.date().month()==12 else 1)
@@ -1347,18 +1359,18 @@ def test_payroll_page(qt, tmp_path, monkeypatch):
     p.action.click()
     assert p.days.isEnabled() and db.get("payroll") is None
     p.days.setText("20")
-    assert p.quarter.text() == "70" and not p.quarter.isReadOnly()
-    p.monthly.setText("60")
-    assert p.quarter.text() == "40"
-    p.quarter.setText("100")
-    assert p.monthly.text() == "0"
-    p.quarter.setText("101")
-    assert not p.monthly.text()
-    p.quarter.setText("20.5")
-    assert p.monthly.text() == "79.5"
-    p.quarter.setText("20")
-    assert p.monthly.text() == "80"
-    p.rules = [["A", "B", "50"]]
+    from payroll import Employee
+    from payroll_ui import weight_fields
+
+    monthly, quarter = weight_fields("30")
+    assert quarter.text() == "70"
+    quarterly_values = [("100", "0"), ("101", ""), ("20.5", "79.5"), ("20", "80")]
+    for value, expected in quarterly_values:
+        quarter.setText(value)
+        assert monthly.text() == expected
+    monthly.setText("60")
+    assert quarter.text() == "40"
+    p.plans = [["80", []], ["50", [["A", "B"]]]]
     p.refresh()
     p.action.click()
     stamp = db.get("payroll")["months"][selected_month.toString("yyyy-MM")]["saved_at"]
@@ -1367,7 +1379,7 @@ def test_payroll_page(qt, tmp_path, monkeypatch):
     assert all(not field.isEnabled() for field in p.fields)
     p.grid.cellDoubleClicked.emit(0, 0)
     p.remove(0)
-    assert len(p.rules) == 1
+    assert len(p.plans) == 2
     p.action.click()
     p.days.setText("0")
     p.action.click()
@@ -1378,19 +1390,29 @@ def test_payroll_page(qt, tmp_path, monkeypatch):
     p.load()
     assert p.last_saved.text().endswith(stamp)
     assert not p.pay_month.isEnabled() and p.pay_month.date() == selected_month
-    assert p.days.text() == "20" and p.quarter.text() == "20" and p.monthly.text() == "80"
-    p.inputs = [("01", "Test", "A", "B", 100, 10, 20, None, True, 10)]
+    assert p.days.text() == "20" and p.plans[0][0] == "80"
+    p.inputs = [
+        Employee(
+            ["", "01", "Test", "A", "B"]
+            + [None] * 7
+            + [100, 100, None, 10, 20, None, None, None, 0, None, "", "", "", "", "是"],
+            "2026-01-10",
+            "10",
+        )
+    ]
     p.compute()
-    assert p.results.item(0, 9).text() == "58.00"
+    assert p.results.item(0, 21).text() == "58.00"
     p.action.click()
     assert p.grid.cellWidget(0, 4).isEnabled()
     p.remove(0)
+    assert len(p.plans) == 2
+    p.remove(1)
     p.compute()
-    assert p.results.item(0, 9).text() == "58.00"
+    assert p.results.item(0, 21).text() == "58.00"
     p.action.click()
     assert p.results.rowCount() == 0
     p.compute()
-    assert p.results.item(0, 9).text() == "56.00"
+    assert p.results.item(0, 21).text() == "56.00"
     p.file.setText("other.xlsx")
     assert not p.inputs and p.results.rowCount() == 0
     w.close()
@@ -1423,7 +1445,7 @@ def test_preview_months(qt, tmp_path):
     w.close()
     w = app.Main(db)
     p = w.payroll
-    p.tabs.setCurrentIndex(1)
+    assert p.pages.currentIndex() == 0
     picker = p.preview_month
     assert [picker.itemData(i) for i in range(picker.count())] == [
         f"{year}-11", f"{year}-07", f"{year}-03"
@@ -1439,14 +1461,282 @@ def test_preview_months(qt, tmp_path):
     assert [w.split.date.itemData(i) for i in range(w.split.date.count())] == [
         f"{year}-11", f"{year}-07", f"{year}-03"
     ]
-    w.show_page(5)
+    w.show_page(4)
+    from payroll import Employee
     for i, amount in enumerate(["111.00", "107.00", "100.00"]):
         picker.setCurrentIndex(i)
         assert p.results.rowCount() == 0 and not p.inputs
-        p.inputs = [("01", "Test", "A", "B", 100, 0, 0, 0, False, None)]
+        p.inputs = [Employee(["","01","Test","A","B"]+[None]*7+[100,100,None,0,0,None,None,None,0,None,"","","","","否"])]
         p.compute()
-        assert p.results.item(0, 9).text() == amount
+        assert p.results.item(0, 21).text() == amount
     p.action.click()
     p.pay_month.setDate(QDate(year, 11, 1))
     assert p.formulas["V"][0].text() == "T+11"
+    w.close()
+
+
+def test_confirmed_payroll_split(qt, tmp_path, sample, monkeypatch):
+    from PySide6.QtCore import QDate
+
+    import payroll_ui
+
+    errors = []
+    monkeypatch.setattr(payroll_ui, "warn", lambda parent, e: errors.append(str(e)))
+    monkeypatch.setattr(payroll_ui, "confirm", lambda *args: False)
+    db = configured_store(tmp_path / "confirm.db")
+    w = app.Main(db)
+    folder = tmp_path / "workspace"
+    folder.mkdir()
+    w.workspace.setText(str(folder))
+    year = QDate.currentDate().year()
+    p, s = w.payroll, w.split
+    s.tmpl.setText(sample["template"])
+    w.show_page(4)
+    assert p.pages.currentIndex() == 0
+    src = Path(sample["input"])
+    book = load_workbook(BytesIO(wb.source(src, "demo")))
+    for i in range(5, 10):
+        for col, value in zip("MNPQU", (100, 100, 10, 20, 3)):
+            book.active[f"{col}{i}"] = value
+    book.active["A4"]="分组标签"
+    book.active["A5"]="区域A"
+    book.active["A6"]=0
+    book.active["AB5"] = "保留"
+    book.active["AB6"] = 0
+    book.active["V5"] = "=T5+U5"
+    book.active.insert_rows(6)
+    original = wb.encode(book, "demo")
+    src.write_bytes(original)
+    p.file.setText(str(src))
+    p.password.setText("demo")
+    p.read()
+    assert [p.results.horizontalHeaderItem(i).text() for i in range(5)] == [
+        "分组标签", "工号", "姓名", "中心", "部门"
+    ]
+    assert [p.results.item(i, 0).text() for i in range(3)] == ["区域A", "0", ""]
+    assert p.results.item(0, 1).text() == "5"
+    assert p.results.item(0, 27).text() == "已核算"
+    target = folder / f"{year}12工资表核算结果.xlsx"
+    assert not target.exists() and p.confirm_button.isEnabled()
+    p.confirm_button.click()
+    assert not errors and target.is_file() and src.read_bytes() == original
+    assert not target.read_bytes().startswith(b"PK")
+    sheet = load_workbook(BytesIO(wb.source(target, "demo"))).active
+    assert [sheet[c+"5"].value for c in "RSTUV"] == [100, 17, 117, 3, 120]
+    assert not sheet["B6"].value and sheet["V7"].value == 120
+    assert sheet["AH5"].value == "甲"
+    assert sheet["AB5"].value == "保留" and sheet["AB7"].value == 0
+    w.show_page(0)
+    assert s.src.text() == str(target) and s.pw.text() == "demo"
+    s.preview()
+    deadline = time.monotonic()+10
+    while w.job and time.monotonic()<deadline:
+        qt.processEvents()
+        time.sleep(.01)
+    assert len(s.groups) == 4
+    assert wb.pay_totals(s.groups[0].rows, s.cfg()) == (34, 240)
+    s.date.setCurrentIndex(1)
+    assert not s.src.text() and not s.groups
+    s.date.setCurrentIndex(0)
+    assert s.src.text() == str(target)
+    saved = target.read_bytes()
+    p.compute()
+    p.confirm_button.click()
+    assert target.read_bytes() == saved
+    w.close()
+    w = app.Main(db)
+    assert w.split.src.text() == str(target)
+    assert w.split.pw.text() != "demo"
+    w.show_page(3)
+    target.unlink()
+    w.show_page(0)
+    assert not w.split.src.text() and not w.split.dest.text()
+    w.close()
+    w = app.Main(db)
+    assert not w.split.src.text()
+    w.close()
+
+
+def test_no_confirmed_result_ignores_saved_input(qt, tmp_path, sample):
+    db = configured_store(tmp_path / "manual.db")
+    w = app.Main(db)
+    w.split.src.setText(sample["input"])
+    w.split.tmpl.setText(sample["template"])
+    w.close()
+    assert db.get("split")["input"] == sample["input"]
+    w = app.Main(db)
+    assert not w.split.src.text() and not w.split.dest.text()
+    assert w.split.tmpl.text() == sample["template"]
+    w.close()
+
+
+def test_cancel_formula_edit(qt, tmp_path):
+    db = mail.Store(tmp_path / "cancel.db")
+    w = app.Main(db)
+    w.show_page(4)
+    w.show()
+    p = w.payroll
+    p.advanced_button.click()
+    assert p.cancel_edit.isHidden()
+    p.action.click()
+    p.days.clear()
+    p.cancel_edit.click()
+    assert db.get("payroll") is None and p.days.text() == "21.75"
+    p.action.click()
+    p.plans.append(["50",[["中心","部门"]]])
+    p.refresh()
+    p.action.click()
+    stored = db.get("payroll")
+    stamp = p.last_saved.text()
+    for width in (820, 1240, 1440):
+        w.resize(width, 680)
+        p.action.click()
+        qt.processEvents()
+        assert p.cancel_edit.isVisible() and p.cancel_edit.x() < p.action.x()
+        p.pay_month.setDate(p.pay_month.date().addMonths(1))
+        p.days.setText("0")
+        p.formulas["T"][0].setText("R+")
+        p.formulas["T"][1].setCurrentIndex(0)
+        p.plans[0][0]="20"
+        p.remove(1)
+        p.cancel_edit.click()
+        assert p.cancel_edit.isHidden() and p.action.text() == "编辑"
+        assert not p.days.isEnabled() and not p.grid.cellWidget(0, 4).isEnabled()
+        assert p.last_saved.text() == stamp and not p.state.text()
+        assert p.plans[0][0] == "30"
+        assert p.config() | {"saved_at": stamp.split("：")[1]} == stored["months"][stored["latest"]]
+        assert db.get("payroll") == stored
+    w.close()
+
+
+def test_advanced_config_for_preview_month(qt, tmp_path):
+    w = app.Main(configured_store(tmp_path / "advanced.db"))
+    w.show_page(4)
+    w.show()
+    p = w.payroll
+    p.preview_month.setCurrentIndex(1)
+    for width in (820, 1240, 1440):
+        w.resize(width, 680)
+        qt.processEvents()
+        assert p.preview_month.isVisible() and p.advanced_button.isVisible()
+        assert p.advanced_button.x() > p.preview_month.geometry().right()
+        p.advanced_button.click()
+        assert p.pay_month.date() == p.preview_month.date()
+        p.action.click()
+        p.pay_month.setDate(p.pay_month.date().addMonths(1))
+        p.cancel_edit.click()
+        assert p.pay_month.date() == p.preview_month.date()
+        p.close_config.click()
+        assert p.pages.currentIndex() == 0 and p.preview_month.currentIndex() == 1
+    w.close()
+
+
+def test_special_scores_leave_and_notes(qt, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QFileDialog, QLineEdit
+
+    import payroll_ui
+    from payroll import HEAD, STAFF
+
+    errors = []
+    monkeypatch.setattr(payroll_ui, "warn", lambda _, e: errors.append(str(e)))
+    w = app.Main(configured_store(tmp_path / "staff.db"))
+    w.workspace.setText(str(tmp_path))
+    w.show_page(4)
+    w.show()
+    p = w.payroll
+    year = p.preview_month.date().year()
+    staff = Workbook()
+    staff.active.append(STAFF)
+    staff.active.append(
+        [
+            "001",
+            "员工",
+            "A",
+            "B",
+            "销售",
+            "2026-01-01",
+            "新人",
+            "否",
+            "否",
+            f"{year}.10-{year}.12",
+            f"{year}.12",
+        ]
+    )
+    path = tmp_path / "人员.xlsx"
+    staff.save(path)
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *_: (str(path), ""))
+    p.open_settings()
+    p.action.click()
+    p.import_btn.click()
+    p.action.click()
+    p.action.click()
+    p.delete_person(0)
+    assert not p.staff
+    p.cancel_edit.click()
+    assert "001" in p.staff
+    p.close_settings()
+    src = Workbook()
+    headers = HEAD.copy()
+    headers[5] = "岗位名称"
+    src.active.append(headers)
+    src.active.append(
+        [
+            "标签A",
+            "001",
+            "员工",
+            "A",
+            "B",
+            "销售",
+            *([None] * 6),
+            2175,
+            2175,
+            None,
+            90,
+            None,
+            *([None] * 9),
+            "是",
+        ]
+    )
+    path = tmp_path / "底稿.xlsx"
+    src.save(path)
+    p.file.setText(str(path))
+    p.start.setValue(2)
+    p.password.clear()
+    p.read()
+    t = p.results
+    assert not errors
+    assert [t.horizontalHeaderItem(i).text() for i in range(27)] == headers
+    assert t.item(0, 5).text() == "销售"
+    assert not t.item(0, 5).flags() & Qt.ItemIsEditable
+    assert t.item(0, 15).text() == "90" and t.item(0, 16).text() == "100"
+    assert not p.confirm_button.isEnabled() and "行为" in t.item(0, 27).text()
+    t.item(0, 15).setText("100")
+    t.item(0, 22).setText("=备注")
+    assert p.confirm_button.isEnabled()
+    selector = t.cellWidget(0, 26)
+    assert selector.currentText() == "否"
+
+    def leave_dialog(parent, title, body, ok, validate):
+        body.findChild(QLineEdit, "", Qt.FindDirectChildrenOnly).setText("10")
+        validate()
+        return True
+
+    monkeypatch.setattr(payroll_ui, "dialog", leave_dialog)
+    selector.setCurrentIndex(1)
+    selector.activated.emit(1)
+    assert t.item(0, 21).text() == "2,000.00"
+    p.compute()
+    p.confirm_button.click()
+    assert not errors
+    sheet = load_workbook(tmp_path / f"{year}12工资表核算结果.xlsx").active
+    assert [sheet[f"{c}2"].value for c in "PQRV"] == [100, 100, 1000, 2000]
+    assert [sheet.cell(2, j).value for j in range(23, 28)] == [
+        "=备注",
+        "新人",
+        "否",
+        "否",
+        "是",
+    ]
+    assert sheet["W2"].data_type == "s"
+    assert f"{year}-12-31" in sheet["AA2"].comment.text
     w.close()

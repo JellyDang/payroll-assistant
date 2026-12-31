@@ -3,13 +3,20 @@
 import ast
 import operator
 import re
+from copy import deepcopy
+from dataclasses import dataclass, field
+from datetime import date
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from io import BytesIO
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from openpyxl import load_workbook
+from openpyxl.comments import Comment
+from openpyxl.utils import get_column_letter
 
-from workbooks import source, text_value
+from workbooks import digest, encode, source, text_value
 
 DEFAULT = {
     "days": "21.75",
@@ -17,12 +24,19 @@ DEFAULT = {
     "exceptions": [],
     "formulas": {
         "R": ["M * 折算系数", 2],
-        "S": ["(P * 月权重 + Q * 季权重) * 折算系数", 0],
+        "S": ["(P * 月权重 + Q * 季权重) * N * 折算系数", 0],
         "T": ["R + S", 2],
+        "U": ["底稿调整额", 2],
         "V": ["T + U", 2],
     },
 }
-TITLES = {"R": "基础工资", "S": "绩效工资", "T": "工资总额", "V": "应发工资合计"}
+TITLES = {
+    "R": "基础工资",
+    "S": "绩效工资",
+    "T": "工资总额",
+    "U": "多退少补",
+    "V": "应发工资合计",
+}
 OPS = {
     ast.Add: operator.add,
     ast.Sub: operator.sub,
@@ -100,23 +114,199 @@ def org(center, department):
     return tuple(str(part or "").strip().casefold() for part in (center, department))
 
 
+STAFF = [
+    "员工编号",
+    "姓名",
+    "中心",
+    "部门",
+    "岗位",
+    "入职时间",
+    "人员类别",
+    "行为是否考核",
+    "业绩是否考核",
+    "行为不考核周期",
+    "业绩不考核周期",
+]
+HEAD = [
+    "标签",
+    "工号",
+    "姓名",
+    "中心",
+    "部门",
+    *[get_column_letter(i) for i in range(6, 13)],
+    "基础工资标准",
+    "绩效工资标准",
+    "O",
+    "行为考核分数",
+    "业绩考核分数",
+    "基础工资",
+    "绩效工资",
+    "工资总额",
+    "多退少补",
+    "应发工资合计",
+    "备注",
+    *STAFF[6:9],
+    "是否当月离职",
+]
+
+
+def upgrade(cfg):
+    cfg = deepcopy(cfg)
+    if "plans" not in cfg:
+        groups = {}
+        for center, dept, w in cfg.pop("exceptions", []):
+            groups.setdefault(str(w), []).append([center, dept])
+        cfg["plans"] = [[cfg.pop("monthly"), []], *[[k, v] for k, v in groups.items()]]
+        old = "(P*月权重+Q*季权重)*折算系数"
+        if cfg["formulas"]["S"][0].replace(" ", "").lstrip("=") == old:
+            cfg["formulas"]["S"][0] = DEFAULT["formulas"]["S"][0]
+    if "U" not in cfg["formulas"]:
+        for col in "RST":
+            cfg["formulas"][col][0] = re.sub(
+                r"\bU\b", "底稿调整额", cfg["formulas"][col][0]
+            )
+        cfg["formulas"]["U"] = DEFAULT["formulas"]["U"].copy()
+    return cfg
+
+
+def weights(plans):
+    result = {}
+    for w, orgs in plans[1:]:
+        if not orgs:
+            raise ValueError("请填写适用组织")
+        for center, dept in orgs:
+            key = org(center, dept)
+            if not all(key) or key in result:
+                raise ValueError("中心、部门必须填写且组合不能重复")
+            result[key] = percentage(w)
+    return result
+
+
+def display(v):
+    return v.strftime("%Y-%m-%d") if isinstance(v, date) else text_value(v)
+
+
+def period(value):
+    pattern = r"(\d{4})[年./-](\d{1,2})月?"
+    match = re.fullmatch(
+        pattern + r"(?:[-—至~～]" + pattern + ")?", value.replace(" ", "")
+    )
+    if match:
+        y, m, y2, m2 = match.groups()
+        first, last = (int(y), int(m)), (int(y2 or y), int(m2 or m))
+        if first <= last and 1 <= first[1] <= 12 and 1 <= last[1] <= 12:
+            return first, last
+    raise ValueError("不考核周期请填写起止月份，例如 2027.1-2027.3")
+
+
+def validate_staff(record):
+    if not record[0]:
+        raise ValueError("请填写员工编号")
+    for i in (7, 8):
+        if record[i] not in ("是", "否"):
+            raise ValueError(f"{STAFF[i]}请填写是或否")
+        if record[i] == "否" or record[i + 2]:
+            period(record[i + 2])
+
+
+def import_staff(data):
+    book = load_workbook(BytesIO(data), read_only=True, data_only=True)
+    try:
+        records = {}
+        columns = None
+        for i, row in enumerate(book.worksheets[0].values, 1):
+            values = list(map(display, row))
+            if columns is None:
+                names = ["员工编号" if v == "工号" else v for v in values]
+                if all(k in names for k in STAFF):
+                    columns = [names.index(k) for k in STAFF]
+                continue
+            record = [values[j] for j in columns]
+            if not any(record):
+                continue
+            try:
+                validate_staff(record)
+                if record[0] in records:
+                    raise ValueError("员工编号重复")
+            except ValueError as e:
+                raise ValueError(f"第 {i} 行：{e}") from None
+            records[record[0]] = record
+        if columns is None:
+            raise ValueError("缺少表头，请按以下字段导入：" + "、".join(STAFF))
+        if not records:
+            raise ValueError("没有可导入的人员")
+        return records
+    finally:
+        book.close()
+
+
+@dataclass
+class Employee:
+    values: list
+    leave_date: str = ""
+    days: str = ""
+    defaults: set = field(default_factory=set)
+
+    adjustment: object = field(init=False)
+
+    def __post_init__(self):
+        self.adjustment = self.values[20]
+
+    def edit(self, j, value):
+        self.defaults.discard(j)
+        self.values[j] = value
+
+    def assess(self, record, month, headers):
+        v = self.values
+        for j in self.defaults:
+            v[j] = None
+        self.defaults.clear()
+        v[23:26] = [""] * 3
+        warnings = []
+        if record:
+            for j in range(23, 26):
+                key = headers[j].replace(" ", "").splitlines()[-1]
+                v[j] = record[STAFF.index(key) if key in STAFF else j - 17]
+            for i, name in enumerate(("行为", "业绩")):
+                if record[7 + i] == "否":
+                    start, end = period(record[9 + i])
+                    if start <= tuple(map(int, month.split("-"))) <= end:
+                        if not display(v[15 + i]):
+                            self.defaults.add(15 + i)
+                            v[15 + i] = 100
+                        if number(v[15 + i], name + "分数") != 100:
+                            warnings.append(name + "免考，应为 100 分")
+        return warnings
+
+    def compute(self, plan):
+        v = self.values
+        return plan.calculate(
+            v[3],
+            v[4],
+            v[12],
+            v[13],
+            v[15],
+            v[16],
+            self.adjustment,
+            bool(self.leave_date),
+            self.days,
+        )
+
+
 class Plan:
     def __init__(self, cfg):
         self.days = number(cfg["days"], "月计薪天数")
         if not 0 < self.days <= 31:
             raise ValueError("月计薪天数须大于 0 且不超过 31")
-        self.default = percentage(cfg["monthly"])
-        self.weights = {}
-        for center, department, monthly in cfg["exceptions"]:
-            key = org(center, department)
-            if not all(key) or key in self.weights:
-                raise ValueError("中心、部门必须填写且组合不能重复")
-            self.weights[key] = percentage(monthly)
+        cfg = upgrade(cfg)
+        self.default = percentage(cfg["plans"][0][0])
+        self.weights = weights(cfg["plans"])
         allowed = {
             "M",
+            "N",
             "P",
             "Q",
-            "U",
+            "底稿调整额",
             "月权重",
             "季权重",
             "折算系数",
@@ -132,16 +322,20 @@ class Plan:
                 raise ValueError(f"{col} 列：{e}") from None
             allowed.add(col)
 
-    def calculate(self, center, department, m, p, q, u, leaving, days):
+    def calculate(self, center, department, m, n, p, q, u, leaving, days):
         monthly = self.weights.get(org(center, department), self.default)
         worked = number(days, "离职员工实际工作天数") if leaving else self.days
         if not 0 <= worked <= 31:
             raise ValueError("工作天数须在 0 至 31 之间")
         env = {
             k: number(v, k + " 列")
-            for k, v in zip("MPQU", (m, p, q, 0 if u is None or u == "" else u))
+            for k, v in zip("MNPQU", (m, n, p, q, 0 if u is None or u == "" else u))
         }
+        # Scores are displayed and exported in points, used as ratios in formulas.
+        env["P"] /= 100
+        env["Q"] /= 100
         env.update(
+            底稿调整额=env.pop("U"),
             月权重=monthly,
             季权重=1 - monthly,
             工作天数=worked,
@@ -162,7 +356,10 @@ class Plan:
 
 
 def employees(path, password, start):
-    data = source(path, password)
+    return read_rows(source(path, password), start)[0]
+
+
+def read_rows(data, start):
     book = load_workbook(BytesIO(data), read_only=True, data_only=True)
     formulas = load_workbook(BytesIO(data), read_only=True)
     try:
@@ -173,11 +370,22 @@ def employees(path, password, start):
         if header and header[-1] == "数据源及核算公式":
             raise ValueError("这是核算说明模板，请选择有员工明细的工资表")
         rows = []
-        seen = set()
-        raw = formulas.worksheets[0].iter_rows(min_row=start, max_col=28)
-        cached = sheet.iter_rows(min_row=start, max_col=28, values_only=True)
+        positions = []
+        codes = set()
+        headers = HEAD.copy()
+        for line in (
+            sheet.iter_rows(max_row=start - 1, max_col=27, values_only=True)
+            if start > 1
+            else ()
+        ):
+            for j, v in enumerate(line):
+                if display(v):
+                    headers[j] = display(v)
+
+        raw = formulas.worksheets[0].iter_rows(min_row=start, max_col=27)
+        cached = sheet.iter_rows(min_row=start, max_col=27, values_only=True)
         for i, (row, original) in enumerate(zip(cached, raw, strict=True), start):
-            for j in (1, 3, 4, 12, 15, 16, 20, 26, 27):
+            for j in (*range(17), 20):
                 c = original[j]
                 if c.data_type == "f" and row[j] is None:
                     raise ValueError(
@@ -193,32 +401,86 @@ def employees(path, password, start):
                     "#NULL!",
                 ):
                     raise ValueError(f"第 {i} 行有错误值，请检查工资表")
-            if not any(v is not None for v in row[1:]):
+            if not any(v is not None for v in (*row[1:17], row[20])):
                 continue
             code = text_value(row[1])
-            if not code or code in seen:
+            if not code or code in codes:
                 raise ValueError(f"第 {i} 行员工编号为空或重复")
-            seen.add(code)
-            flag = text_value(row[26])
-            if flag not in ("", "否", "是"):
-                raise ValueError(f"第 {i} 行 AA 列请填是或否")
+            codes.add(code)
+            positions.append(i)
             rows.append(
-                (
-                    code,
-                    row[2],
-                    row[3],
-                    row[4],
-                    row[12],
-                    row[15],
-                    row[16],
-                    row[20],
-                    flag == "是",
-                    row[27],
+                Employee(
+                    [
+                        *row[:17],
+                        None,
+                        None,
+                        None,
+                        row[20] or 0,
+                        None,
+                        "",
+                        "",
+                        "",
+                        "",
+                        "否",
+                    ]
                 )
             )
         if not rows:
             raise ValueError("未找到员工明细")
-        return rows
+        return rows, positions, headers
     finally:
         book.close()
         formulas.close()
+
+
+def save_result(path, password, start, snapshot, inputs, amounts, target):
+    data, positions = snapshot
+    if source(path, password) != data:
+        raise ValueError("工资表已变更，请重新读取")
+    book = load_workbook(BytesIO(data), data_only=True)
+    sheet = book.worksheets[0]
+    formulas = load_workbook(BytesIO(data), read_only=True)
+    try:
+        for cells in formulas.worksheets[0].iter_rows(min_row=start):
+            for ref in cells:
+                if (
+                    ref.data_type == "f"
+                    and ref.column not in (18, 19, 20, 22, 23, 24, 25, 26, 27)
+                    and sheet[ref.coordinate].value is None
+                ):
+                    raise ValueError(
+                        f"{ref.coordinate} 公式缺少结果，请在 Excel 中重算并保存后重新读取"
+                    )
+    finally:
+        formulas.close()
+    for other in list(book):
+        if other != sheet:
+            book.remove(other)
+    sheet.sheet_state = "visible"
+    # Write the calculated values at their original rows, including after blank lines.
+    for row, employee, result in zip(positions, inputs, amounts, strict=True):
+        for col, amount in result.items():
+            sheet[f"{col}{row}"] = amount
+        for j in (15, 16):
+            sheet.cell(row, j + 1).value = Decimal(str(employee.values[j]))
+        for j in range(22, 27):
+            cell = sheet.cell(row, j + 1)
+            cell.value = employee.values[j]
+            cell.data_type = "s"
+        sheet[f"AA{row}"].comment = (
+            Comment(
+                f"离职日期 {employee.leave_date}，工作天数 {employee.days}", "薪酬助手"
+            )
+            if employee.leave_date
+            else None
+        )
+    blob = encode(book, password)
+    # Finish writing before replacing a previously confirmed workbook.
+    with NamedTemporaryFile(dir=target.parent, suffix=".tmp", delete=False) as f:
+        tmp = Path(f.name)
+    try:
+        tmp.write_bytes(blob)
+        tmp.replace(target)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return {"path": str(target), "sha": digest(blob), "start": start}

@@ -1,10 +1,35 @@
 from copy import deepcopy
 from decimal import Decimal
+from pathlib import Path
 
-from PySide6.QtCore import QDate, QDateTime, QSignalBlocker, Signal
-from PySide6.QtWidgets import QCheckBox, QTabWidget, QVBoxLayout, QWidget
+from PySide6.QtCore import QDate, QDateTime, QSignalBlocker, Qt, Signal
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QCheckBox,
+    QDateEdit,
+    QFileDialog,
+    QPlainTextEdit,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
 
-from payroll import DEFAULT, TITLES, Plan, employees, org, percentage
+from payroll import (
+    DEFAULT,
+    HEAD,
+    STAFF,
+    TITLES,
+    Plan,
+    display,
+    import_staff,
+    number,
+    percentage,
+    read_rows,
+    save_result,
+    upgrade,
+    validate_staff,
+    weights,
+)
 from widgets import (
     SavedMonthPicker,
     box,
@@ -12,6 +37,7 @@ from widgets import (
     cell,
     chooser,
     combo,
+    confirm,
     dialog,
     edit,
     form,
@@ -24,6 +50,7 @@ from widgets import (
     table,
     warn,
 )
+from workbooks import source
 
 
 def percent(weight):
@@ -56,28 +83,40 @@ def weight_fields(initial=""):
 
 class Payroll(QWidget):
     month_saved = Signal(str)
+    result_changed = Signal(str)
 
     def __init__(self, app):
         super().__init__()
         self.app = app
-        self.rules = []
+        self.result_passwords = {}
+        self.snapshot = None
         self.inputs = []
-        self.tabs = QTabWidget()
-        self.tabs.addTab(self.settings(), "公式配置")
-        self.tabs.addTab(self.preview(), "核算预览")
+        self.headers = HEAD
+        self.pages = QStackedWidget()
+        self.pages.addWidget(self.preview())
+        self.pages.addWidget(self.settings())
+        self.title = label("薪酬核算", "title")
         layout = QVBoxLayout(self)
-        layout.addWidget(label("薪酬核算", "title"))
-        layout.addWidget(self.tabs, 1)
+        layout.addWidget(self.title)
+        layout.addWidget(line())
+        layout.addWidget(self.pages, 1)
         self.load()
-        self.tabs.currentChanged.connect(self.refresh_months)
+
+    def open_settings(self):
+        self.load(self.preview_month.currentData())
+        self.title.setText("薪酬核算 · 高级配置")
+        self.pages.setCurrentIndex(1)
+
+    def close_settings(self):
+        self.refresh_months()
+        self.title.setText("薪酬核算")
+        self.pages.setCurrentIndex(0)
 
     def settings(self):
         self.pay_month = month(compact=True)
         self.pay_month.dateChanged.connect(self.select_config)
         self.days = edit()
-        self.monthly, self.quarter = weight_fields()
-        for field in (self.days, self.monthly, self.quarter):
-            field.setFixedWidth(96)
+        self.days.setFixedWidth(96)
         self.formulas = {}
         rows = [
             ("薪酬月份", box(self.pay_month, None)),
@@ -91,15 +130,24 @@ class Payroll(QWidget):
             self.formulas[col] = (field, precision)
             rows.append((col + "  " + title, box((field, 1), precision)))
         self.grid = table(
-            ["中心", "部门", "月度权重", "季度权重", "操作"], [0, 0, 104, 104, 130]
+            ["方案", "月度权重", "季度权重", "适用组织", "操作"], [90, 100, 100, 0, 130]
         )
-        self.grid.setMinimumHeight(222)
+        self.grid.setMinimumHeight(155)
+        self.grid.horizontalHeader().setMinimumSectionSize(92)
+        self.grid.horizontalHeader().sectionResized.connect(self.resize_plans)
+        self.grid.setWordWrap(True)
+        self.staff_grid = table(
+            [*STAFF, "操作"],
+            [120, 100, 150, 150, 120, 128, 120, 140, 140, 165, 165, 130],
+        )
+        self.staff_grid.setMinimumHeight(225)
+        self.staff_grid.cellDoubleClicked.connect(lambda i, _: self.edit_person(i))
+        self.import_btn = btn("导入 Excel", self.import_people)
+        self.add_person = btn("新增人员", self.edit_person, glyph="plus")
         self.grid.cellDoubleClicked.connect(lambda row, _: self.change(row))
         self.state = label("", "note")
         self.fields = [
             self.days,
-            self.monthly,
-            self.quarter,
             *[v for pair in self.formulas.values() for v in pair],
         ]
         for field in self.fields:
@@ -109,16 +157,16 @@ class Payroll(QWidget):
                 else field.currentIndexChanged
             )
             signal.connect(self.changed)
-        self.add_org = btn("新增组织", self.change, glyph="plus")
+        self.add_org = btn("新增方案", self.change, glyph="plus")
         content = stack(
             form(rows),
             label(
-                "M 基础岗位工资　P 月度绩效结果　Q 季度绩效结果　U 多退少补",
+                "M 基础工资标准　N 绩效工资标准　P 行为考核分数　Q 业绩考核分数　底稿调整额取自 U 列，空白按 0 计",
                 "note",
                 True,
             ),
             label(
-                "支持 +、−、×、÷ 和括号，可引用上方已核算的列。折算系数 = 工作天数 ÷ 计薪天数，在职员工按 1 计算。",
+                "P、Q 按百分制输入，公式中 100 分按 1 计算。折算系数 = 工作天数 ÷ 计薪天数，在职员工按 1 计算。",
                 "note",
                 True,
             ),
@@ -128,22 +176,22 @@ class Payroll(QWidget):
                 None,
                 self.add_org,
             ),
-            box(
-                "默认月度权重",
-                self.monthly,
-                "%",
-                16,
-                "季度权重",
-                self.quarter,
-                "%",
-                None,
-            ),
             label(
-                "按中心和部门同时匹配。未单独配置的组织使用默认权重。修改任一权重，另一项自动补足至 100%。",
+                "按中心和部门匹配，未指定的组织使用方案1。修改任一权重，另一项自动补足至 100%。",
                 "note",
                 True,
             ),
-            (self.grid, 1),
+            self.grid,
+            line(),
+            box(
+                label("特殊考核人员", "heading"), None, self.import_btn, self.add_person
+            ),
+            label(
+                "名单跨月共用，按工号更新。免考周期含起止月份，例如 2027.1-2027.3。行为对应 P 列，业绩对应 Q 列。",
+                "note",
+                True,
+            ),
+            (self.staff_grid, 1),
             margins=(2, 14, 6, 10),
         )
         content.setStyleSheet("""
@@ -152,48 +200,64 @@ class Payroll(QWidget):
             }
             QPushButton#link:disabled { background: transparent; color: #8996aa; }
         """)
+        self.close_config = btn("关闭", self.close_settings)
+        self.cancel_edit = btn("取消", lambda: self.load(self.edit_key))
         self.action = btn("编辑", self.toggle_edit, "primary")
         self.last_saved = label("", "note")
-        return page(content, self.last_saved, self.state, None, self.action)
+        return page(
+            content,
+            self.last_saved,
+            self.state,
+            None,
+            self.close_config,
+            self.cancel_edit,
+            self.action,
+        )
 
     def show_saved_time(self, cfg):
         self.last_saved.setText(f"最后保存时间：{cfg.get('saved_at') or '暂无记录'}")
 
     def set_editing(self, enabled):
         self.editing = enabled
+        self.close_config.setVisible(not enabled)
+        self.cancel_edit.setVisible(enabled)
         self.pay_month.setEnabled(enabled)
         self.action.setText("保存" if enabled else "编辑")
         for field in self.fields:
             field.setEnabled(enabled)
-        self.add_org.setEnabled(enabled)
-        # Keep the table scrollable when its rows are locked.
-        self.grid.setStyleSheet(
-            ""
-            if enabled
-            else "QTableWidget::item { background: #f3f5f9; color: #738198; }"
-        )
-        for row in range(self.grid.rowCount()):
-            self.grid.cellWidget(row, 4).setEnabled(enabled)
+        for button in (self.add_org, self.import_btn, self.add_person):
+            button.setEnabled(enabled)
+        for grid in (self.grid, self.staff_grid):
+            grid.setStyleSheet(
+                ""
+                if enabled
+                else "QTableWidget::item { background: #f3f5f9; color: #738198; }"
+            )
+            for row in range(grid.rowCount()):
+                grid.cellWidget(row, grid.columnCount() - 1).setEnabled(enabled)
 
     def toggle_edit(self):
         if self.editing:
             self.save()
         else:
+            self.edit_key = self.pay_month.date().toString("yyyy-MM")
             self.state.clear()
             self.set_editing(True)
 
     def changed(self):
         self.state.setText("配置尚未保存")
 
-    def load(self):
+    def load(self, key=None):
         stored = self.app.db.get("payroll", DEFAULT)
         if "months" in stored:
             self.months = stored["months"]
-            cfg = self.months[stored["latest"]]
+            cfg = self.months[key if key in self.months else stored["latest"]]
         else:
             # Earlier releases kept a single configuration, sometimes without a month.
             cfg = stored
             self.months = {cfg["month"]: cfg} if cfg.get("month") else {}
+        self.staff = stored.get("staff", {})
+        self.refresh_staff()
         saved_month = QDate.fromString(cfg.get("month", ""), "yyyy-MM")
         with QSignalBlocker(self.pay_month):
             self.pay_month.setDate(
@@ -214,8 +278,8 @@ class Payroll(QWidget):
 
     def fill_config(self, cfg):
         self.days.setText(cfg["days"])
-        self.monthly.setText(cfg["monthly"])
-        self.rules = deepcopy(cfg["exceptions"])
+        cfg = upgrade(cfg)
+        self.plans = cfg["plans"]
         for col, (field, precision) in self.formulas.items():
             text, digits = cfg["formulas"][col]
             field.setText(text)
@@ -228,8 +292,7 @@ class Payroll(QWidget):
         return {
             "month": self.pay_month.date().toString("yyyy-MM"),
             "days": self.days.text().strip(),
-            "monthly": self.monthly.text().strip(),
-            "exceptions": self.rules,
+            "plans": self.plans,
             "formulas": {
                 col: [field.text().strip(), precision.currentIndex()]
                 for col, (field, precision) in self.formulas.items()
@@ -245,12 +308,15 @@ class Payroll(QWidget):
             )
             key = cfg["month"]
             months = {**self.months, key: deepcopy(cfg)}
-            self.app.db.put("payroll", {"latest": key, "months": months})
+            self.app.db.put(
+                "payroll", {"latest": key, "months": months, "staff": self.staff}
+            )
             self.months = months
             self.refresh_months(preferred=key)
             self.month_saved.emit(key)
             if self.preview_month.currentData() == key:
                 self.results.setRowCount(0)
+                self.confirm_button.setEnabled(False)
                 if self.inputs:
                     self.summary.setText("配置已保存，请重新核算")
             self.show_saved_time(cfg)
@@ -260,80 +326,172 @@ class Payroll(QWidget):
             warn(self, e)
 
     def refresh(self):
-        self.grid.setRowCount(len(self.rules))
-        for i, (center, dept, value) in enumerate(self.rules):
+        self.grid.setRowCount(0)
+        self.grid.setRowCount(len(self.plans))
+        for i, (value, orgs) in enumerate(self.plans):
+            groups = {}
+            for center, dept in orgs:
+                groups.setdefault(center, []).append(dept)
+            scope = "\n".join(c + "：" + "、".join(ds) for c, ds in groups.items())
             weight = percentage(value)
-            for j, v in enumerate([center, dept, percent(weight), percent(1 - weight)]):
+            for j, v in enumerate(
+                [f"方案{i + 1}", percent(weight), percent(1 - weight), scope or "默认"]
+            ):
                 cell(self.grid, i, j, v)
-            self.grid.setCellWidget(
-                i,
-                4,
-                box(
-                    btn("编辑", lambda n=i: self.change(n), "link"),
-                    btn("删除", lambda n=i: self.remove(n), "link"),
-                    gap=2,
-                ),
-            )
+            actions = [btn("编辑", lambda n=i: self.change(n), "link")]
+            if i:
+                actions.append(btn("删除", lambda n=i: self.remove(n), "link"))
+            self.grid.setCellWidget(i, 4, box(*actions, gap=2))
+        self.resize_plans()
+
+    def resize_plans(self):
+        for i in range(self.grid.rowCount()):
+            self.grid.resizeRowToContents(i)
+            self.grid.setRowHeight(i, max(43, self.grid.rowHeight(i)))
 
     def remove(self, row):
-        if not self.editing:
-            return
-        self.rules.pop(row)
-        self.refresh()
-        self.changed()
+        if self.editing and row:
+            self.plans.pop(row)
+            self.refresh()
+            self.changed()
 
     def change(self, row=None):
         if not self.editing:
             return
-        values = self.rules[row] if row is not None else ["", "", "50"]
-        center, dept = map(edit, values[:2])
-        weight, quarter = weight_fields(values[2])
+        value, orgs = self.plans[row] if row is not None else ("50", [])
+        weight, quarter = weight_fields(value)
+        fields = [
+            ("月度权重", box((weight, 1), "%")),
+            ("季度权重", box((quarter, 1), "%")),
+        ]
+        if row != 0:
+            scope = QPlainTextEdit()
+            scope.setPlaceholderText("每行一个中心，例如\n销售中心：销售一部、销售二部")
+            scope.setPlainText("\n".join("：".join(pair) for pair in orgs))
+            fields.append(("适用组织", scope))
+        else:
+            fields.append(("适用组织", label("默认，适用于其他方案未指定的组织")))
 
         def apply():
-            a, b, w = [v.text().strip() for v in (center, dept, weight)]
+            w = weight.text().strip()
             percentage(w)
-            if (
-                not a
-                or not b
-                or any(
-                    org(a, b) == org(x, y)
-                    for i, (x, y, _) in enumerate(self.rules)
-                    if i != row
-                )
-            ):
-                raise ValueError("中心、部门必须填写且组合不能重复")
+            pairs = []
+            if row != 0:
+                for entry in scope.toPlainText().splitlines():
+                    if not entry.strip():
+                        continue
+                    center, sep, depts = entry.replace(":", "：").partition("：")
+                    if not sep:
+                        raise ValueError("请按「中心：部门、部门」填写")
+                    pairs.extend(
+                        [
+                            [center.strip(), d.strip()]
+                            for d in depts.replace(",", "、")
+                            .replace("，", "、")
+                            .split("、")
+                        ]
+                    )
+            plans = self.plans.copy()
             if row is None:
-                self.rules.append([a, b, w])
+                plans.append([w, pairs])
             else:
-                self.rules[row] = [a, b, w]
+                plans[row] = [w, pairs]
+            weights(plans)
+            self.plans = plans
 
         if dialog(
             self,
-            "组织绩效权重",
-            form(
-                [
-                    ("中心", center),
-                    ("部门", dept),
-                    ("月度权重", box((weight, 1), "%")),
-                    ("季度权重", box((quarter, 1), "%")),
-                ]
-            ),
+            "新增方案" if row is None else f"编辑方案{row + 1}",
+            form(fields),
             ok="确定",
             validate=apply,
         ):
             self.refresh()
             self.changed()
 
-    def refresh_months(self, tab=1, *, preferred=None):
-        if tab != 1:
+    def refresh_staff(self):
+        self.staff_grid.setRowCount(0)
+        self.staff_grid.setRowCount(len(self.staff))
+        for i, record in enumerate(self.staff.values()):
+            for j, value in enumerate(record):
+                cell(self.staff_grid, i, j, value)
+            self.staff_grid.setCellWidget(
+                i,
+                len(STAFF),
+                box(
+                    btn("编辑", lambda n=i: self.edit_person(n), "link"),
+                    btn("删除", lambda n=i: self.delete_person(n), "link"),
+                    gap=2,
+                ),
+            )
+
+    def delete_person(self, i):
+        if not self.editing:
             return
+        code = self.staff_grid.item(i, 0).text()
+        del self.staff[code]
+        self.refresh_staff()
+        self.changed()
+
+    def edit_person(self, i=None):
+        if not self.editing:
+            return
+        code = self.staff_grid.item(i, 0).text() if i is not None else None
+        old = self.staff.get(code, [""] * len(STAFF))
+        fields = []
+        for j, v in enumerate(old):
+            if j in (7, 8):
+                field = combo(["是", "否"])
+                field.setCurrentText(v or "是")
+            else:
+                field = edit(v, "2027.1-2027.3" if j > 8 else "")
+            fields.append(field)
+
+        def apply():
+            record = [
+                f.currentText() if j in (7, 8) else f.text().strip()
+                for j, f in enumerate(fields)
+            ]
+            validate_staff(record)
+            if record[0] != code and record[0] in self.staff:
+                raise ValueError("员工编号重复")
+            if code and record[0] != code:
+                del self.staff[code]
+            self.staff[record[0]] = record
+
+        if dialog(
+            self,
+            "特殊考核人员",
+            form(list(zip(STAFF, fields))),
+            ok="确定",
+            validate=apply,
+        ):
+            self.refresh_staff()
+            self.changed()
+
+    def import_people(self):
+        if not self.editing:
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "导入特殊考核人员", self.app.workspace.text(), "Excel (*.xlsx)"
+        )
+        if path:
+            try:
+                records = import_staff(Path(path).read_bytes())
+                self.staff.update(records)
+                self.refresh_staff()
+                self.state.setText(f"已导入 {len(records)} 人，尚未保存")
+            except Exception as e:  # noqa: BLE001
+                warn(self, e)
+
+    def refresh_months(self, *, preferred=None):
         if self.preview_month.refresh(self.months, preferred):
             self.clear_rows()
         available = bool(self.preview_month.count())
         for widget in self.preview_actions:
             widget.setEnabled(available)
         self.month_hint.setText(
-            "" if available else "请先在「公式配置」保存今年的薪酬月份"
+            "" if available else "请先在「高级配置」保存今年的薪酬月份"
         )
 
     def preview_config(self):
@@ -343,45 +501,48 @@ class Payroll(QWidget):
         return self.months[key]
 
     def preview(self):
+        self.advanced_button = btn("高级配置  ›", self.open_settings, "link")
         self.preview_month = SavedMonthPicker()
         self.preview_month.currentIndexChanged.connect(self.clear_rows)
         self.month_hint = label("", "note")
         self.preview_actions = (
-            btn("读取工资表", self.read),
+            btn("读取底稿", self.read),
             btn("单人试算", self.trial),
             btn("重新核算", self.compute, "primary"),
         )
-        self.file = edit(hint="选择含员工明细的工资表（.xlsx）")
+        self.file = edit(hint="选择含员工明细的底稿（.xlsx）")
         self.password = edit(str(QDate.currentDate().year()), "打开密码", secret=True)
         self.password.setMaximumWidth(132)
         self.start = spin(5, 1)
         self.start.setMaximumWidth(90)
-        self.results = table(
-            [
-                "工号",
-                "姓名",
-                "中心",
-                "部门",
-                "月 / 季权重",
-                "R 基础工资",
-                "S 绩效工资",
-                "T 工资总额",
-                "U 多退少补",
-                "V 应发工资",
-                "核算状态",
-            ],
-            [108, 100, 160, 150, 132, 125, 125, 125, 125, 130, 250],
+        self.results = table([*HEAD, "核算状态"], [126] * 27 + [350])
+        self.results.setSelectionBehavior(QAbstractItemView.SelectItems)
+        self.results.setEditTriggers(
+            QAbstractItemView.DoubleClicked
+            | QAbstractItemView.EditKeyPressed
+            | QAbstractItemView.AnyKeyPressed
         )
+        self.results.itemChanged.connect(self.edit_value)
         self.file.textChanged.connect(self.clear_rows)
         self.start.valueChanged.connect(self.clear_rows)
-        self.results.cellDoubleClicked.connect(lambda row, _: self.trial(row))
+
+        self.confirm_button = btn("确认", self.confirm_result, "primary")
+        self.confirm_button.setEnabled(False)
         self.summary = label("", "note", True)
         return stack(
             form(
                 [
-                    ("薪酬月份", box(self.preview_month, self.month_hint, None)),
                     (
-                        "工资表",
+                        "薪酬月份",
+                        box(
+                            self.preview_month,
+                            self.advanced_button,
+                            self.month_hint,
+                            None,
+                        ),
+                    ),
+                    (
+                        "核算底稿",
                         box(
                             (self.file, 1),
                             self.password,
@@ -400,132 +561,269 @@ class Payroll(QWidget):
                 ]
             ),
             label(
-                "按所选月份已保存的公式试算，不修改原表。AA 列填是否离职，离职员工可在 AB 列填实际工作天数，或双击明细补录。",
+                "双击 P、Q 列修改分数，W 列填写备注。AA 列选择「是」填写离职日期和工作天数。点击「确认」另存当月工资表。",
                 "note",
                 True,
             ),
             (self.results, 1),
-            self.summary,
+            box((self.summary, 1), self.confirm_button),
             margins=(2, 15, 4, 12),
         )
 
+    def result_key(self, month):
+        workspace = self.app.workspace.text().strip()
+        root = str(Path(workspace).expanduser().resolve()) if workspace else ""
+        return f"payroll_result:{month}:{root}"
+
     def clear_rows(self):
+        self.confirm_button.setEnabled(False)
+        self.snapshot = None
         self.inputs = []
+        self.headers = HEAD
+        self.results.setHorizontalHeaderLabels([*HEAD, "核算状态"])
         self.results.setRowCount(0)
         self.summary.setText("")
 
     def read(self):
         self.clear_rows()
         try:
-            rows = employees(self.file.text(), self.password.text(), self.start.value())
+            self.preview_config()
+            data = source(self.file.text(), self.password.text())
+            rows, positions, self.headers = read_rows(data, self.start.value())
+            self.snapshot = data, positions
+            self.results.setHorizontalHeaderLabels([*self.headers, "核算状态"])
+            metrics = self.results.horizontalHeader().fontMetrics()
+            for i, title in enumerate(self.headers):
+                self.results.setColumnWidth(
+                    i, max(126, metrics.horizontalAdvance(title) + 36)
+                )
         except Exception as e:  # noqa: BLE001 - report invalid workbook formats
             warn(self, e)
             return
         self.inputs = rows
         self.compute()
 
-    def trial(self, row=None):
-        vals = (
-            self.inputs[row]
-            if row is not None
-            else ("试算", "", "", "", "", "", "", "", False, "")
-        )
-        fields = [edit("" if v is None else str(v)) for v in vals[:8]]
-        for field in fields[:2]:
-            field.setReadOnly(True)
+    def trial(self):
+        from PySide6.QtWidgets import QMessageBox
+
+        titles = [
+            "中心",
+            "部门",
+            "M 基础工资标准",
+            "N 绩效工资标准",
+            "P 行为考核分数",
+            "Q 业绩考核分数",
+            "U 多退少补",
+        ]
+        fields = [edit() for _ in titles]
         leaving = QCheckBox("当月离职")
-        leaving.setChecked(vals[8])
-        days = edit("" if vals[9] is None else str(vals[9]), "实际工作天数")
-        days.setEnabled(leaving.isChecked())
+        days = edit(hint="实际工作天数")
+        days.setEnabled(False)
         leaving.toggled.connect(days.setEnabled)
-        body = form(
-            list(
-                zip(
-                    [
-                        "工号",
-                        "姓名",
-                        "中心",
-                        "部门",
-                        "M 基础岗位工资",
-                        "P 月度绩效结果",
-                        "Q 季度绩效结果",
-                        "U 多退少补",
-                    ],
-                    fields,
-                )
-            )
-            + [("工作天数", box(leaving, days))]
-        )
 
         def apply():
-            data = tuple(v.text().strip() for v in fields) + (
-                leaving.isChecked(),
-                days.text().strip(),
+            data = [field.text().strip() for field in fields]
+            weight, result = Plan(self.preview_config()).calculate(
+                *data, leaving.isChecked(), days.text()
             )
-            weight, result = Plan(self.preview_config()).calculate(*data[2:])
-            if row is None:
-                from PySide6.QtWidgets import QMessageBox
+            details = [f"月度 / 季度权重　{percent(weight)} / {percent(1 - weight)}"]
+            details.extend(f"{k}  {TITLES[k]}　{v:,f}" for k, v in result.items())
+            QMessageBox.information(self, "单人试算结果", "\n".join(details))
 
-                details = [
-                    f"月度 / 季度权重　{percent(weight)} / {percent(1 - weight)}"
-                ]
-                details.extend(
-                    f"{key}  {TITLES[key]}　{amount:,f}"
-                    for key, amount in result.items()
-                )
-                QMessageBox.information(self, "单人试算结果", "\n".join(details))
-            else:
-                self.inputs[row] = data
+        dialog(
+            self,
+            "单人试算",
+            form([*zip(titles, fields), ("工作天数", box(leaving, days))]),
+            ok="试算",
+            validate=apply,
+        )
 
-        if (
-            dialog(
+    def leave(self, i, index):
+        employee = self.inputs[i]
+        selector = self.results.cellWidget(i, 26)
+        if index:
+            first = self.preview_month.date()
+            last = first.addDays(first.daysInMonth() - 1)
+            date = QDateEdit()
+            date.setDisplayFormat("yyyy-MM-dd")
+            date.setCalendarPopup(True)
+            date.setDateRange(first, last)
+            date.setDate(
+                QDate.fromString(employee.leave_date, "yyyy-MM-dd")
+                if employee.leave_date
+                else last
+            )
+            days = edit(employee.days, "实际工作天数")
+
+            def apply():
+                if not 0 <= number(days.text(), "工作天数") <= first.daysInMonth():
+                    raise ValueError("工作天数须在当月天数范围内")
+
+                employee.leave_date = date.date().toString("yyyy-MM-dd")
+                employee.days = days.text().strip()
+
+            if not dialog(
                 self,
-                "单人试算" if row is None else "调整试算数据",
-                body,
-                ok="试算",
+                "当月离职 · " + display(employee.values[2]),
+                form([("离职日期", date), ("工作天数", days)]),
+                ok="确定",
                 validate=apply,
-            )
-            and row is not None
-        ):
-            self.compute()
-            self.results.selectRow(row)
+            ):
+                selector.setCurrentIndex(int(bool(employee.leave_date)))
+                return
+        else:
+            employee.leave_date = employee.days = ""
+        employee.values[26] = "是" if index else "否"
+        selector.setToolTip(
+            f"{employee.leave_date} · {employee.days} 天" if index else ""
+        )
+        self.calculate_row(i)
+        self.summarize()
+
+    def edit_value(self, item):
+        i, j = item.row(), item.column()
+        if j not in (15, 16, 22):
+            return
+        self.inputs[i].edit(j, item.text() if j == 22 else item.text().strip())
+        self.calculate_row(i)
+        self.summarize()
 
     def compute(self):
+        self.confirm_button.setEnabled(False)
         self.results.setRowCount(0)
-        self.summary.setText("")
+        self.summary.clear()
         try:
-            cfg = self.preview_config()
-            plan = Plan(cfg)
+            self.plan = Plan(self.preview_config())
         except ValueError as e:
             warn(self, e)
             return
         if not self.inputs:
-            self.summary.setText("请先读取工资表，或点击「单人试算」")
+            self.summary.setText("请先读取底稿，或点击「单人试算」")
             return
-        total = Decimal(0)
-        errors = 0
+        self.calculated = [None] * len(self.inputs)
+        self.issues = set()
         self.results.setRowCount(len(self.inputs))
-        for i, data in enumerate(self.inputs):
-            for j, v in enumerate(data[:4]):
-                cell(self.results, i, j, v if v is not None else "")
-            try:
-                monthly, amounts = plan.calculate(*data[2:])
-                cell(self.results, i, 4, f"{percent(monthly)} / {percent(1 - monthly)}")
-                for j, col in enumerate("RSTUV", 5):
-                    val = amounts[col] if col != "U" else Decimal(str(data[7] or 0))
-                    cell(self.results, i, j, f"{val:,f}")
-                total += amounts["V"]
-                cell(self.results, i, 10, "已折算" if data[8] else "已核算")
-            except ValueError as e:
-                errors += 1
-                cell(self.results, i, 10, str(e), color="#c63b24")
-        self.summary.setText(
-            self.preview_month.currentText()
-            + " · "
-            + f"{len(self.inputs)} 条明细 · "
-            + (
-                f"{errors} 条需修正，请查看核算状态"
-                if errors
-                else f"应发合计 {total:,.{max(2, cfg['formulas']['V'][1])}f} 元"
+        with QSignalBlocker(self.results):
+            for i, employee in enumerate(self.inputs):
+                for j in range(15):
+                    item = cell(self.results, i, j, display(employee.values[j]))
+                    item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                selector = combo(["否", "是"])
+                selector.setCurrentIndex(int(bool(employee.leave_date)))
+                selector.activated.connect(lambda index, row=i: self.leave(row, index))
+                self.results.setCellWidget(i, 26, selector)
+                self.calculate_row(i)
+        self.summarize()
+
+    def calculate_row(self, i):
+        employee = self.inputs[i]
+        v = employee.values
+        self.calculated[i] = None
+        self.issues.discard(i)
+        for j in range(17, 22):
+            v[j] = None
+        try:
+            issues = employee.assess(
+                self.staff.get(display(v[1])),
+                self.preview_month.currentData(),
+                self.headers,
             )
+            _, amounts = employee.compute(self.plan)
+            for j, k in zip(range(17, 22), "RSTUV"):
+                v[j] = amounts[k]
+            self.calculated[i] = amounts
+            if issues:
+                self.issues.add(i)
+            status = "；".join(issues) or (
+                f"已折算 · {employee.leave_date} · {employee.days} 天"
+                if employee.leave_date
+                else "已核算"
+            )
+        except ValueError as e:
+            status = str(e)
+            self.issues.add(i)
+        with QSignalBlocker(self.results):
+            for j in range(15, 26):
+                editable = j in (15, 16, 22)
+                value = v[j]
+                text = (
+                    f"{value:,f}"
+                    if isinstance(value, Decimal)
+                    else (str(value) if j == 22 else display(value))
+                )
+                item = self.results.item(i, j)
+                if item is None:
+                    item = cell(
+                        self.results, i, j, text, color="#125bc8" if editable else None
+                    )
+                    if not editable:
+                        item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+                else:
+                    item.setText(text)
+                    item.setToolTip(text)
+            item = cell(
+                self.results,
+                i,
+                27,
+                status,
+                color="#c63b24" if i in self.issues else None,
+            )
+            item.setFlags(item.flags() & ~Qt.ItemIsEditable)
+
+    def summarize(self):
+        if self.issues:
+            text = f"{len(self.issues)} 条需修正，首条工号 {display(self.inputs[min(self.issues)].values[1])} · {self.results.item(min(self.issues), 27).text()}"
+        else:
+            total = sum(a["V"] for a in self.calculated)
+            places = max(2, self.preview_config()["formulas"]["V"][1])
+            text = f"应发合计 {total:,.{places}f} 元"
+        self.summary.setText(
+            f"{self.preview_month.currentText()} · {len(self.inputs)} 条明细 · {text}"
         )
+        self.confirm_button.setEnabled(self.snapshot is not None and not self.issues)
+
+    def confirm_result(self):
+        if not self.confirm_button.isEnabled():
+            return
+        try:
+            self.preview_config()
+            key = self.preview_month.currentData()
+            record_key = self.result_key(key)
+            src = Path(self.file.text()).resolve()
+            workspace = self.app.workspace.text().strip()
+            folder = Path(workspace).expanduser().resolve() if workspace else src.parent
+            if not folder.is_dir():
+                raise ValueError("工作空间不存在，请重新选择")
+            target = folder / (
+                self.preview_month.date().toString("yyyyMM") + "工资表核算结果.xlsx"
+            )
+            if target.is_symlink() or target in (
+                src,
+                Path(self.app.split.tmpl.text()).resolve(),
+                Path(self.app.mail.contact_file.text()).resolve(),
+            ):
+                raise ValueError(
+                    "结果文件与原表、模板或收件人配置冲突，请更换工作空间或文件名"
+                )
+            if target.exists() and not confirm(
+                self, "是否覆盖同名工资表？", str(target), "覆盖"
+            ):
+                return
+            password = self.password.text()
+            record = save_result(
+                str(src),
+                password,
+                self.start.value(),
+                self.snapshot,
+                self.inputs,
+                self.calculated,
+                target,
+            )
+            self.app.db.put(record_key, record)
+            self.result_passwords[record_key] = password
+            self.result_changed.emit(key)
+            self.confirm_button.setEnabled(False)
+            self.summary.setText(self.summary.text() + f" · 已保存 {target.name}")
+            self.summary.setToolTip(str(target))
+        except Exception as exc:  # noqa: BLE001 - report workbook and filesystem errors
+            warn(self, exc)
