@@ -88,3 +88,75 @@ def test_period_and_plans():
     for bad in ("2027.4-2027.3", "2027.0", "2027.13", ""):
         with pytest.raises(ValueError):
             period(bad)
+
+
+def test_staff_template_and_long_exemptions():
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    from payroll import HEAD, STAFF, Employee, import_staff, staff_template
+
+    book = load_workbook(BytesIO(staff_template()))
+    sheet = book.active
+    assert [c.value for c in sheet[1]] == STAFF
+    sheet["I1"] = "业绩是否考核\n考核"
+    sheet["J1"] = "行为不参与期间"
+    sheet.append(
+        [
+            1,
+            "张三",
+            "中心",
+            "部门",
+            "岗位",
+            "2021.07.09",
+            "内勤",
+            "否",
+            "否",
+            "2026.1-9999.12",
+            "2026.1-2026.12",
+        ]
+    )
+    person = import_staff(encode(book))["1"]
+    emp = Employee([None] * 27)
+    for month, defaults in [
+        ("2025-12", set()),
+        ("2026-01", {15, 16}),
+        ("2026-12", {15, 16}),
+        ("2027-01", {15}),
+        ("9999-12", {15}),
+    ]:
+        assert not emp.assess(person, month, HEAD)
+        assert emp.defaults == defaults
+        for j in (15, 16):
+            assert emp.values[j] == (100 if j in defaults else None)
+
+
+def test_version_sequence(tmp_path):
+    from payroll import next_result
+
+    for v in [2, 10, 4]:
+        (tmp_path / f"202612-销售组织薪酬-V{v}.xlsx").touch()
+    assert next_result(tmp_path, "202612")[1] == 11
+    assert next_result(tmp_path, "202612", {"version": 12})[1] == 13
+    assert next_result(tmp_path, "202701")[1] == 1
+
+
+def test_chinese_preview_headers():
+    from payroll import HEAD, payroll_headers
+
+    sheet = Workbook().active
+    labels, _ = payroll_headers(sheet, 5)
+    assert labels == HEAD
+    assert labels[5:12] == [
+        "公司",
+        "现岗位名称",
+        "年薪标准",
+        "职级",
+        "基础岗位工资",
+        "绩效工资",
+        "销售奖金/年终奖",
+    ]
+    assert labels[14] == "月度发放规划金额"
+    sheet["I3"] = "2026年职级"
+    assert payroll_headers(sheet, 5)[0][8] == "2026年职级"

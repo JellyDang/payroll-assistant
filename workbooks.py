@@ -246,6 +246,11 @@ class Group:
 
 
 def read_groups(cfg, password, template_password):
+    groups, temp, _ = read_preview(cfg, password, template_password)
+    return groups, temp
+
+
+def read_preview(cfg, password, template_password):
     raw = source(cfg["input"], password)
     temp = source(cfg["template"], template_password, template=True)
     wb = load_workbook(BytesIO(raw), data_only=True)
@@ -257,34 +262,58 @@ def read_groups(cfg, password, template_password):
     rule = active_rule(cfg)
     indexes = {key: col(key) for key in rule_columns(rule)}
     keys = set(indexes.values())
-    if min(keys) < first or max(keys) > ws.max_column:
-        raise ValueError("判断列和拆分列必须在原表明细起始列与原表末列之间。")
+    if max(keys) > ws.max_column:
+        raise ValueError(
+            f"判断列或拆分列 {letter(max(keys))} 超出原表末列 {letter(ws.max_column)}。"
+        )
+    # Rule inputs can lie outside the detail range copied to the template.
+    left, right = min(first, *keys), max(last, *keys)
+    employee = (cfg.get("employee") or "B").strip().upper()
+    case = rule["cases"][0]
+    roster = None
+    if (
+        len(rule["cases"]) == 1
+        and not case.get("all_rows")
+        and case.get("when") == employee
+    ):
+        roster = set(condition_values(case["value"]))
+    skipped = 0
     if last < first or last > ws.max_column or end < start or end > 1048576:
         raise ValueError("请检查数据起止行、列")
     formulas = load_workbook(BytesIO(raw), read_only=True, data_only=False)[ws.title]
     groups = defaultdict(list)
     overlaps = defaultdict(int)
     for i, refs in enumerate(
-        formulas.iter_rows(
-            min_row=start, max_row=end, min_col=first, max_col=max([last, *keys])
-        ),
+        formulas.iter_rows(min_row=start, max_row=end, min_col=left, max_col=right),
         start,
     ):
-        vals = [ws.cell(i, j) for j in range(first, max(last, *keys) + 1)]
-        for cell, ref in zip(vals, refs):
-            if cell.column > last and cell.column not in keys:
-                continue
+
+        def checked_value(j, i=i, refs=refs):
+            cell = ws.cell(i, j)
+            ref = refs[j - left]
             if cell.data_type == "e" or (ref.data_type == "f" and cell.value is None):
                 raise ValueError(
                     f"{cell.coordinate} 存在错误或公式没有缓存结果，请在 Excel 中重算并保存。"
                 )
-        data = [c.value for c in vals[: last - first + 1]]
-        if not any(v is not None and str(v).strip() for v in data):
+            return cell.value
+
+        if roster is not None:
+            code = text_value(checked_value(indexes[employee]))
+            if code and code not in roster:
+                skipped += 1
+                continue
+        data = [checked_value(j) for j in range(first, last + 1)]
+        if not any(text_value(v) for v in data):
             continue
-        values = {k: text_value(ws.cell(i, j).value) for k, j in indexes.items()}
+        values = {
+            k: text_value(data[j - first] if first <= j <= last else checked_value(j))
+            for k, j in indexes.items()
+        }
         branch, parts, overlap = route(rule, values, i)
         groups[branch, parts].append(data)
         overlaps[branch, parts] += overlap
+    if not groups and skipped:
+        raise ValueError(f"没有匹配指定工号的明细，请检查 {employee} 列和工号名单。")
     if not groups:
         raise ValueError(f"从 {cfg['first']}{start} 开始未发现工资明细，请检查原表。")
     out = []
@@ -304,7 +333,7 @@ def read_groups(cfg, password, template_password):
         out.append(Group(org, parts, rows, name, index, overlaps[index, parts]))
     # Validate the template before starting any output.
     template_xml.validate(temp, cfg)
-    return out, temp
+    return out, temp, skipped
 
 
 def write_group(group, raw, cfg, password):

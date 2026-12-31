@@ -22,14 +22,18 @@ from payroll import (
     Plan,
     display,
     import_staff,
+    next_result,
     number,
     percentage,
     read_rows,
+    rounded,
     save_result,
+    staff_template,
     upgrade,
     validate_staff,
     weights,
 )
+from payroll_grid import PayrollGrid, ScoreEditor
 from widgets import (
     SavedMonthPicker,
     box,
@@ -37,7 +41,6 @@ from widgets import (
     cell,
     chooser,
     combo,
-    confirm,
     dialog,
     edit,
     form,
@@ -184,7 +187,11 @@ class Payroll(QWidget):
             self.grid,
             line(),
             box(
-                label("特殊考核人员", "heading"), None, self.import_btn, self.add_person
+                label("特殊考核人员", "heading"),
+                None,
+                btn("导出模板", self.export_template),
+                self.import_btn,
+                self.add_person,
             ),
             label(
                 "名单跨月共用，按工号更新。免考周期含起止月份，例如 2027.1-2027.3。行为对应 P 列，业绩对应 Q 列。",
@@ -469,6 +476,19 @@ class Payroll(QWidget):
             self.refresh_staff()
             self.changed()
 
+    def export_template(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出特殊考核人员模板",
+            str(Path(self.app.workspace.text()) / "特殊考核人员模板.xlsx"),
+            "Excel (*.xlsx)",
+        )
+        if path:
+            try:
+                Path(path).write_bytes(staff_template())
+            except OSError as exc:
+                warn(self, exc)
+
     def import_people(self):
         if not self.editing:
             return
@@ -515,13 +535,18 @@ class Payroll(QWidget):
         self.password.setMaximumWidth(132)
         self.start = spin(5, 1)
         self.start.setMaximumWidth(90)
-        self.results = table([*HEAD, "核算状态"], [126] * 27 + [350])
+        self.sheet = PayrollGrid(HEAD)
+        self.results = self.sheet.right
         self.results.setSelectionBehavior(QAbstractItemView.SelectItems)
         self.results.setEditTriggers(
             QAbstractItemView.DoubleClicked
             | QAbstractItemView.EditKeyPressed
             | QAbstractItemView.AnyKeyPressed
         )
+        for j in (15, 16):
+            editor = ScoreEditor(self.results)
+            editor.committed.connect(self.apply_edit)
+            self.results.setItemDelegateForColumn(j, editor)
         self.results.itemChanged.connect(self.edit_value)
         self.file.textChanged.connect(self.clear_rows)
         self.start.valueChanged.connect(self.clear_rows)
@@ -560,12 +585,19 @@ class Payroll(QWidget):
                     ),
                 ]
             ),
-            label(
-                "双击 P、Q 列修改分数，W 列填写备注。AA 列选择「是」填写离职日期和工作天数。点击「确认」另存当月工资表。",
-                "note",
-                True,
+            box(
+                (
+                    label(
+                        "点击表头筛选。双击 P、Q 修改分数，W 填备注，AA 选「是」填写离职信息。确认保存全部明细。",
+                        "note",
+                        True,
+                    ),
+                    1,
+                ),
+                btn("清除筛选", self.sheet.clear_filters, "link"),
+                btn("显示列", self.sheet.columns),
             ),
-            (self.results, 1),
+            (self.sheet, 1),
             box((self.summary, 1), self.confirm_button),
             margins=(2, 15, 4, 12),
         )
@@ -580,8 +612,8 @@ class Payroll(QWidget):
         self.snapshot = None
         self.inputs = []
         self.headers = HEAD
-        self.results.setHorizontalHeaderLabels([*HEAD, "核算状态"])
         self.results.setRowCount(0)
+        self.sheet.reset(HEAD)
         self.summary.setText("")
 
     def read(self):
@@ -589,14 +621,9 @@ class Payroll(QWidget):
         try:
             self.preview_config()
             data = source(self.file.text(), self.password.text())
-            rows, positions, self.headers = read_rows(data, self.start.value())
+            rows, positions, self.headers, groups = read_rows(data, self.start.value())
             self.snapshot = data, positions
-            self.results.setHorizontalHeaderLabels([*self.headers, "核算状态"])
-            metrics = self.results.horizontalHeader().fontMetrics()
-            for i, title in enumerate(self.headers):
-                self.results.setColumnWidth(
-                    i, max(126, metrics.horizontalAdvance(title) + 36)
-                )
+            self.sheet.reset(self.headers, groups)
         except Exception as e:  # noqa: BLE001 - report invalid workbook formats
             warn(self, e)
             return
@@ -678,14 +705,19 @@ class Payroll(QWidget):
             f"{employee.leave_date} · {employee.days} 天" if index else ""
         )
         self.calculate_row(i)
+        self.sheet.row_changed(i)
         self.summarize()
 
     def edit_value(self, item):
         i, j = item.row(), item.column()
         if j not in (15, 16, 22):
             return
-        self.inputs[i].edit(j, item.text() if j == 22 else item.text().strip())
+        self.apply_edit(i, j, item.text() if j == 22 else item.text().strip())
+
+    def apply_edit(self, i, j, text):
+        self.inputs[i].edit(j, text)
         self.calculate_row(i)
+        self.sheet.row_changed(i)
         self.summarize()
 
     def compute(self):
@@ -707,12 +739,17 @@ class Payroll(QWidget):
             for i, employee in enumerate(self.inputs):
                 for j in range(15):
                     item = cell(self.results, i, j, display(employee.values[j]))
+                    item.setTextAlignment(Qt.AlignCenter)
                     item.setFlags(item.flags() & ~Qt.ItemIsEditable)
                 selector = combo(["否", "是"])
+                selector.setEditable(True)
+                selector.lineEdit().setReadOnly(True)
+                selector.lineEdit().setAlignment(Qt.AlignCenter)
                 selector.setCurrentIndex(int(bool(employee.leave_date)))
                 selector.activated.connect(lambda index, row=i: self.leave(row, index))
                 self.results.setCellWidget(i, 26, selector)
                 self.calculate_row(i)
+        self.sheet.fit()
         self.summarize()
 
     def calculate_row(self, i):
@@ -751,23 +788,42 @@ class Payroll(QWidget):
                     if isinstance(value, Decimal)
                     else (str(value) if j == 22 else display(value))
                 )
+                if j in (15, 16) and text:
+                    try:
+                        text = f"{rounded(number(value, '分数'), 2):.2f}"
+                    except ValueError:
+                        pass
                 item = self.results.item(i, j)
                 if item is None:
                     item = cell(
                         self.results, i, j, text, color="#125bc8" if editable else None
                     )
+                    item.setTextAlignment(Qt.AlignCenter)
                     if not editable:
                         item.setFlags(item.flags() & ~Qt.ItemIsEditable)
                 else:
                     item.setText(text)
                     item.setToolTip(text)
+                if j in (15, 16):
+                    item.setData(Qt.UserRole, display(value))
+            if employee.defaults:
+                status += (
+                    " · "
+                    + "、".join(
+                        "行为" if j == 15 else "业绩" for j in sorted(employee.defaults)
+                    )
+                    + "免考，已补 100 分"
+                )
             item = cell(
                 self.results,
                 i,
                 27,
                 status,
-                color="#c63b24" if i in self.issues else None,
+                color="#c63b24"
+                if i in self.issues
+                else ("#087655" if employee.defaults else None),
             )
+            item.setTextAlignment(Qt.AlignCenter)
             item.setFlags(item.flags() & ~Qt.ItemIsEditable)
 
     def summarize(self):
@@ -777,6 +833,9 @@ class Payroll(QWidget):
             total = sum(a["V"] for a in self.calculated)
             places = max(2, self.preview_config()["formulas"]["V"][1])
             text = f"应发合计 {total:,.{places}f} 元"
+        filled = sum(bool(e.defaults) for e in self.inputs)
+        if filled:
+            text += f" · {filled} 人免考已补分"
         self.summary.setText(
             f"{self.preview_month.currentText()} · {len(self.inputs)} 条明细 · {text}"
         )
@@ -794,8 +853,10 @@ class Payroll(QWidget):
             folder = Path(workspace).expanduser().resolve() if workspace else src.parent
             if not folder.is_dir():
                 raise ValueError("工作空间不存在，请重新选择")
-            target = folder / (
-                self.preview_month.date().toString("yyyyMM") + "工资表核算结果.xlsx"
+            target, version = next_result(
+                folder,
+                self.preview_month.date().toString("yyyyMM"),
+                self.app.db.get(record_key),
             )
             if target.is_symlink() or target in (
                 src,
@@ -805,10 +866,6 @@ class Payroll(QWidget):
                 raise ValueError(
                     "结果文件与原表、模板或收件人配置冲突，请更换工作空间或文件名"
                 )
-            if target.exists() and not confirm(
-                self, "是否覆盖同名工资表？", str(target), "覆盖"
-            ):
-                return
             password = self.password.text()
             record = save_result(
                 str(src),
@@ -819,6 +876,7 @@ class Payroll(QWidget):
                 self.calculated,
                 target,
             )
+            record["version"] = version
             self.app.db.put(record_key, record)
             self.result_passwords[record_key] = password
             self.result_changed.emit(key)

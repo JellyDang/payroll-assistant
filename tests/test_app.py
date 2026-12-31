@@ -172,8 +172,11 @@ def test_groups(sample):
         and groups[0].org == "华北中心-北京销售部"
         and len(groups[0].rows) == 2
     )
-    with pytest.raises(ValueError):
-        wb.read_groups(sample | {"first": "E"}, "demo", "")
+    groups, _ = wb.read_groups(sample | {"first": "E", "employee": ""}, "demo", "")
+    assert groups[0].org == "华北中心-北京销售部"
+    assert groups[0].rows[0][0] == "北京销售部"
+    with pytest.raises(ValueError, match="起止行、列"):
+        wb.read_groups(sample | {"first": "X"}, "demo", "")
     with pytest.raises(ValueError):
         wb.read_groups(sample | {"pattern": "{年月}.xlsx"}, "demo", "")
 
@@ -993,6 +996,11 @@ def test_pay_columns(qt, tmp_path):
         qt.processEvents()
         panel = s.pages.currentWidget()
         assert panel.window() is w and not s.method.isVisible()
+        modules = panel.findChildren(type(panel), "splitModule")
+        assert len(modules) == 2
+        assert modules[0].geometry().bottom() < modules[1].y()
+        for module, title in zip(modules, ["拆分规则", "后台管理规则"]):
+            assert title in {item.text() for item in module.findChildren(QLabel)}
         buttons = {btn.text(): btn for btn in panel.findChildren(QPushButton)}
         assert "返回" not in buttons
         fields = {i.accessibleName(): i for i in panel.findChildren(QLineEdit)}
@@ -1482,7 +1490,6 @@ def test_confirmed_payroll_split(qt, tmp_path, sample, monkeypatch):
 
     errors = []
     monkeypatch.setattr(payroll_ui, "warn", lambda parent, e: errors.append(str(e)))
-    monkeypatch.setattr(payroll_ui, "confirm", lambda *args: False)
     db = configured_store(tmp_path / "confirm.db")
     w = app.Main(db)
     folder = tmp_path / "workspace"
@@ -1516,7 +1523,7 @@ def test_confirmed_payroll_split(qt, tmp_path, sample, monkeypatch):
     assert [p.results.item(i, 0).text() for i in range(3)] == ["区域A", "0", ""]
     assert p.results.item(0, 1).text() == "5"
     assert p.results.item(0, 27).text() == "已核算"
-    target = folder / f"{year}12工资表核算结果.xlsx"
+    target = folder / f"{year}12-销售组织薪酬-V1.xlsx"
     assert not target.exists() and p.confirm_button.isEnabled()
     p.confirm_button.click()
     assert not errors and target.is_file() and src.read_bytes() == original
@@ -1543,6 +1550,8 @@ def test_confirmed_payroll_split(qt, tmp_path, sample, monkeypatch):
     p.compute()
     p.confirm_button.click()
     assert target.read_bytes() == saved
+    target = folder / f"{year}12-销售组织薪酬-V2.xlsx"
+    assert target.exists() and s.src.text()==str(target)
     w.close()
     w = app.Main(db)
     assert w.split.src.text() == str(target)
@@ -1708,7 +1717,8 @@ def test_special_scores_leave_and_notes(qt, tmp_path, monkeypatch):
     assert [t.horizontalHeaderItem(i).text() for i in range(27)] == headers
     assert t.item(0, 5).text() == "销售"
     assert not t.item(0, 5).flags() & Qt.ItemIsEditable
-    assert t.item(0, 15).text() == "90" and t.item(0, 16).text() == "100"
+    assert t.item(0, 15).text() == "90.00" and t.item(0, 16).text() == "100.00"
+    assert "业绩免考，已补 100 分" in t.item(0,27).text()
     assert not p.confirm_button.isEnabled() and "行为" in t.item(0, 27).text()
     t.item(0, 15).setText("100")
     t.item(0, 22).setText("=备注")
@@ -1728,7 +1738,7 @@ def test_special_scores_leave_and_notes(qt, tmp_path, monkeypatch):
     p.compute()
     p.confirm_button.click()
     assert not errors
-    sheet = load_workbook(tmp_path / f"{year}12工资表核算结果.xlsx").active
+    sheet = load_workbook(tmp_path / f"{year}12-销售组织薪酬-V1.xlsx").active
     assert [sheet[f"{c}2"].value for c in "PQRV"] == [100, 100, 1000, 2000]
     assert [sheet.cell(2, j).value for j in range(23, 28)] == [
         "=备注",
@@ -1740,3 +1750,133 @@ def test_special_scores_leave_and_notes(qt, tmp_path, monkeypatch):
     assert sheet["W2"].data_type == "s"
     assert f"{year}-12-31" in sheet["AA2"].comment.text
     w.close()
+
+
+def test_payroll_headers_filters_columns(qt, tmp_path, monkeypatch):
+    from payroll import HEAD
+
+    w = app.Main(configured_store(tmp_path / "headers.db"))
+    w.show()
+    p = w.payroll
+    book = Workbook()
+    s = book.active
+    s["A3"] = "标签"
+    s.merge_cells("A3:A4")
+    s["P3"] = "绩效结果"
+    s.merge_cells("P3:Q3")
+    for j, title in enumerate(HEAD[1:], 2):
+        s.cell(4, j, title)
+    for i in range(35):
+        s.append(
+            [
+                "内勤",
+                i + 1,
+                "员工",
+                "超长中心名称测试" * 2,
+                "销售部" if i % 2 else "人事部",
+                *([None] * 7),
+                100,
+                100,
+                None,
+                90,
+                73.2130156349206,
+            ]
+        )
+    path = tmp_path / "sheet.xlsx"
+    book.save(path)
+    p.file.setText(str(path))
+    p.password.clear()
+    p.read()
+    grid = p.sheet
+    t = p.results
+    assert grid.spans[15] == (15, 16)
+    assert grid.labels[0] == "标签"
+    assert t.item(0, 16).text() == "73.21"
+    assert p.inputs[0].values[16] == 73.2130156349206
+    from PySide6.QtTest import QTest
+    from PySide6.QtWidgets import QLineEdit
+
+    t.editItem(t.item(0, 16))
+    qt.processEvents()
+    editor = qt.focusWidget()
+    assert isinstance(editor, QLineEdit) and editor.text() == "73.2130156349206"
+    editor.selectAll()
+    QTest.keyClicks(editor, "73.214")
+    QTest.keyClick(editor, Qt.Key_Return)
+    qt.processEvents()
+    assert t.item(0, 16).text() == "73.21"
+    assert p.inputs[0].values[16] == "73.214"
+    for width in (820, 1240, 1440):
+        w.resize(width, 700)
+        qt.processEvents()
+        t.horizontalScrollBar().setValue(420)
+        t.verticalScrollBar().setValue(80)
+        qt.processEvents()
+        assert grid.left.columnViewportPosition(0) == 0
+        assert grid.left.rowViewportPosition(3) == t.rowViewportPosition(3)
+        assert grid.left.rowHeight(0) == t.rowHeight(0)
+        assert (
+            grid.left.columnViewportPosition(4) + grid.left.columnWidth(4)
+            <= grid.left.viewport().width()
+        )
+    monkeypatch.setattr(
+        grid, "choose", lambda title, options, selected, apply: apply({"销售部"})
+    )
+    grid.filter_column(4)
+    assert grid.left.isRowHidden(0) and t.isRowHidden(0) and not t.isRowHidden(1)
+    grid.clear_filters()
+    assert not t.isRowHidden(0)
+    monkeypatch.setattr(
+        grid,
+        "choose",
+        lambda title, options, selected, apply: apply(set(range(28)) - {0, 15}),
+    )
+    grid.columns()
+    assert grid.left.isColumnHidden(0) and t.isColumnHidden(15)
+    monkeypatch.setattr(
+        grid, "choose", lambda title, options, selected, apply: apply(set(range(28)))
+    )
+    grid.columns()
+    assert not grid.left.isColumnHidden(0) and not t.isColumnHidden(15)
+    w.close()
+
+
+def test_employee_list_split_by_label(sample):
+    case = {
+        "when": "B",
+        "value": "1200,87,858,1047,1273,1276,10385,10219",
+        "columns": ["A"],
+        "pattern": "{年月}-销售组织薪酬-{A}",
+    }
+    rule = {"name": "省区销售经理", "sep": "-", "cases": [case]}
+    cfg = sample | {"rules": [rule], "selected_rule": rule["name"], "employee": "B"}
+    src = Path(cfg["input"])
+    book = load_workbook(BytesIO(wb.source(src, "demo")))
+    sheet = book.active
+    for i, (label, code) in enumerate(
+        [("华东", 1200), ("华南", "87"), ("华东", 858), (None, 187), ("华东", "087")], 5
+    ):
+        sheet[f"A{i}"] = label
+        sheet[f"B{i}"] = code
+    src.write_bytes(wb.encode(book, "demo"))
+    groups, raw, skipped = wb.read_preview(cfg, "demo", "")
+    assert skipped == 2
+    assert [(g.org, len(g.rows)) for g in groups] == [("华东", 2), ("华南", 1)]
+    first = groups[0]
+    assert first.name == "2026年12月-销售组织薪酬-华东.xlsx"
+    assert [r[0] for r in first.rows] == [1200, 858]
+    path = Path(wb.write_group(first, raw, cfg, "demo"))
+    wb.audit(path, first, cfg, "demo")
+    result = load_workbook(BytesIO(wb.source(path, "demo"))).active
+    assert result["A5"].value is None and result["B5"].value == 1200
+    assert result["S5"].value == sheet["S5"].value
+    assert result["V6"].value == sheet["V7"].value
+    case["value"] = "999"
+    with pytest.raises(ValueError, match="没有匹配指定工号"):
+        wb.read_groups(cfg, "demo", "")
+    case["value"] = "187"
+    with pytest.raises(ValueError, match="缺少拆分列 A"):
+        wb.read_groups(cfg, "demo", "")
+    case["columns"] = ["AI"]
+    with pytest.raises(ValueError, match="超出原表末列"):
+        wb.read_groups(cfg, "demo", "")

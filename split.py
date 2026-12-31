@@ -439,12 +439,27 @@ class Split(QWidget):
             self.app.db.put("split", self.cfg())
             back()
 
+        def module(*items):
+            block = stack(*items, gap=10, margins=(16, 12, 16, 14))
+            block.setObjectName("splitModule")
+            block.setAttribute(Qt.WA_StyledBackground, True)
+            block.setStyleSheet(
+                "QWidget#splitModule {background:#f9fbff; border:1px solid #d6e0ef; border-radius:8px;}"
+            )
+            return block
+
         settings = stack(
             label("高级设置", "title"),
             line(),
             (
                 page(
-                    stack(rules, line(), panel, None, margins=(0, 12, 8, 12)),
+                    stack(
+                        module(rules),
+                        module(label("后台管理规则", "heading"), line(), panel),
+                        None,
+                        gap=16,
+                        margins=(0, 12, 8, 12),
+                    ),
                     (error, 1),
                     btn("关闭", back),
                     btn("保存", save, "primary"),
@@ -454,7 +469,7 @@ class Split(QWidget):
         )
         self.pages.addWidget(settings)
         self.pages.setCurrentWidget(settings)
-        fields["start"].setFocus()
+        rules.grid.setFocus()
 
     def toggle(self):
         visible = sum(not self.grid.isRowHidden(i) for i in range(self.grid.rowCount()))
@@ -502,7 +517,7 @@ class Split(QWidget):
                 if accepted:
                     self.app.work("正在读取工资表", read, done)
                 return
-            self.groups, self.raw, self.fingerprint, totals = result
+            self.groups, self.raw, self.fingerprint, totals, skipped = result
             self.snapshot = cfg
             self.grid.blockSignals(True)
             self.grid.setRowCount(len(self.groups))
@@ -535,6 +550,7 @@ class Split(QWidget):
             self.grid.blockSignals(False)
             self.summary.setText(
                 f"{len(self.groups)} 个组织 · {sum(len(g.rows) for g in self.groups)} 人"
+                + (f" · 名单外跳过 {skipped} 人" if skipped else "")
             )
             self.filter()
 
@@ -547,12 +563,18 @@ class Split(QWidget):
             if expected and stamp[0] != expected:
                 raise ValueError("核算结果文件已变更或不存在，请重新核算。")
             try:
-                groups, raw = wb.read_groups(read_cfg, pw, tpw)
+                groups, raw, skipped = wb.read_preview(read_cfg, pw, tpw)
             except wb.TemplatePasswordRequired as exc:
                 return exc.with_traceback(None)
             if self.files(cfg) != stamp:
                 raise ValueError("源文件已更新，请重新预览")
-            return groups, raw, stamp, [wb.pay_totals(g.rows, cfg) for g in groups]
+            return (
+                groups,
+                raw,
+                stamp,
+                [wb.pay_totals(g.rows, cfg) for g in groups],
+                skipped,
+            )
 
         self.app.work("正在读取工资表", read, done)
 

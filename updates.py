@@ -12,7 +12,7 @@ from urllib.parse import urljoin, urlparse
 
 import requests
 
-VERSION = "1.2.4"
+VERSION = "1.2.5"
 REPO = "JellyDang/payroll-assistant"
 RELEASES = f"https://github.com/{REPO}/releases"
 LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"

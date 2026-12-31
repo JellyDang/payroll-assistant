@@ -73,6 +73,7 @@ if sys.argv[1] == "win":
         "rule_ui.py",
         "payroll.py",
         "payroll_ui.py",
+        "payroll_grid.py",
         "workbooks.py",
         "template_xml.py",
         "updates.py",

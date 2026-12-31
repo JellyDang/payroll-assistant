@@ -12,9 +12,10 @@ from io import BytesIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
 from openpyxl.comments import Comment
-from openpyxl.utils import get_column_letter
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.worksheet.datavalidation import DataValidation
 
 from workbooks import digest, encode, source, text_value
 
@@ -133,10 +134,16 @@ HEAD = [
     "姓名",
     "中心",
     "部门",
-    *[get_column_letter(i) for i in range(6, 13)],
+    "公司",
+    "现岗位名称",
+    "年薪标准",
+    "职级",
+    "基础岗位工资",
+    "绩效工资",
+    "销售奖金/年终奖",
     "基础工资标准",
     "绩效工资标准",
-    "O",
+    "月度发放规划金额",
     "行为考核分数",
     "业绩考核分数",
     "基础工资",
@@ -209,19 +216,60 @@ def validate_staff(record):
             period(record[i + 2])
 
 
+def staff_template():
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "特殊考核人员"
+    sheet.append(STAFF)
+    for cell in sheet[1]:
+        cell.font = Font(bold=True, color="17223E")
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+        cell.fill = PatternFill("solid", fgColor="9AB6DF")
+        dim = sheet.column_dimensions[cell.column_letter]
+        dim.width = max(16, len(cell.value) * 2 + 8)
+        dim.number_format = "@"
+    sheet.row_dimensions[1].height = 26
+    sheet.auto_filter.ref = "A1:K1"
+    sheet.freeze_panes = "A2"
+    flags = DataValidation(type="list", formula1='"是,否"', showErrorMessage=True)
+    sheet.add_data_validation(flags)
+    flags.add("H2:I1048576")
+    return encode(book)
+
+
+def staff_header(value):
+    name = re.sub(r"[\s\u200b\ufeff*＊：:]+", "", value)
+    if name in ("工号", "员工工号"):
+        return "员工编号"
+    for kind in ("行为", "业绩"):
+        if name.startswith(kind + "是否考核") or name == kind + "是否参与考核":
+            return kind + "是否考核"
+        if name in (
+            kind + "不参与周期",
+            kind + "不参与考核周期",
+            kind + "不考核期间",
+            kind + "不参与期间",
+        ):
+            return kind + "不考核周期"
+    return name
+
+
 def import_staff(data):
     book = load_workbook(BytesIO(data), read_only=True, data_only=True)
     try:
         records = {}
         columns = None
+        missing = set(STAFF)
         for i, row in enumerate(book.worksheets[0].values, 1):
             values = list(map(display, row))
             if columns is None:
-                names = ["员工编号" if v == "工号" else v for v in values]
+                names = [staff_header(v) for v in values]
+                if len(set(STAFF) - set(names)) < len(missing):
+                    missing = set(STAFF) - set(names)
                 if all(k in names for k in STAFF):
                     columns = [names.index(k) for k in STAFF]
                 continue
-            record = [values[j] for j in columns]
+            record = [values[j] if j < len(values) else "" for j in columns]
             if not any(record):
                 continue
             try:
@@ -232,7 +280,7 @@ def import_staff(data):
                 raise ValueError(f"第 {i} 行：{e}") from None
             records[record[0]] = record
         if columns is None:
-            raise ValueError("缺少表头，请按以下字段导入：" + "、".join(STAFF))
+            raise ValueError("缺少表头：" + "、".join(k for k in STAFF if k in missing))
         if not records:
             raise ValueError("没有可导入的人员")
         return records
@@ -265,7 +313,7 @@ class Employee:
         warnings = []
         if record:
             for j in range(23, 26):
-                key = headers[j].replace(" ", "").splitlines()[-1]
+                key = staff_header(headers[j])
                 v[j] = record[STAFF.index(key) if key in STAFF else j - 17]
             for i, name in enumerate(("行为", "业绩")):
                 if record[7 + i] == "否":
@@ -359,30 +407,55 @@ def employees(path, password, start):
     return read_rows(source(path, password), start)[0]
 
 
+def payroll_headers(sheet, start):
+    # Non-standard detail starts may leave only one heading row.
+    top = [""] * 27
+    labels = HEAD.copy()
+    if start > 4:
+        top = [display(sheet.cell(3, j).value) for j in range(1, 28)]
+        for span in sheet.merged_cells.ranges:
+            if span.min_row == 3 and span.max_col > span.min_col and span.min_col <= 27:
+                for j in range(span.min_col, min(27, span.max_col)):
+                    top[j] = top[span.min_col - 1]
+    if start > 1:
+        for j in range(27):
+            value = display(sheet.cell(min(4, start - 1), j + 1).value)
+            if value:
+                labels[j] = value
+            elif top[j]:
+                labels[j] = top[j]
+                top[j] = ""
+    return labels, top
+
+
+def next_result(folder, month, previous=None):
+    prefix = f"{month}-销售组织薪酬-V"
+    pattern = re.compile(re.escape(prefix) + r"(\d+)\.xlsx", re.IGNORECASE)
+    last = (previous or {}).get("version", 0)
+    for entry in folder.iterdir():
+        match = pattern.fullmatch(entry.name)
+        if match:
+            last = max(last, int(match[1]))
+    return folder / f"{prefix}{last + 1}.xlsx", last + 1
+
+
 def read_rows(data, start):
-    book = load_workbook(BytesIO(data), read_only=True, data_only=True)
+    book = load_workbook(BytesIO(data), data_only=True)
     formulas = load_workbook(BytesIO(data), read_only=True)
     try:
         sheet = book.worksheets[0]
-        header = next(
-            sheet.iter_rows(min_row=6, max_row=6, max_col=4, values_only=True), ()
-        )
-        if header and header[-1] == "数据源及核算公式":
+        if sheet.max_row >= 6 and sheet["D6"].value == "数据源及核算公式":
             raise ValueError("这是核算说明模板，请选择有员工明细的工资表")
+        if sheet.max_row < start:
+            raise ValueError("未找到员工明细")
         rows = []
         positions = []
         codes = set()
-        headers = HEAD.copy()
-        for line in (
-            sheet.iter_rows(max_row=start - 1, max_col=27, values_only=True)
-            if start > 1
-            else ()
-        ):
-            for j, v in enumerate(line):
-                if display(v):
-                    headers[j] = display(v)
+        headers, groups = payroll_headers(sheet, start)
 
-        raw = formulas.worksheets[0].iter_rows(min_row=start, max_col=27)
+        raw = formulas.worksheets[0].iter_rows(
+            min_row=start, max_row=sheet.max_row, max_col=27
+        )
         cached = sheet.iter_rows(min_row=start, max_col=27, values_only=True)
         for i, (row, original) in enumerate(zip(cached, raw, strict=True), start):
             for j in (*range(17), 20):
@@ -427,7 +500,7 @@ def read_rows(data, start):
             )
         if not rows:
             raise ValueError("未找到员工明细")
-        return rows, positions, headers
+        return rows, positions, headers, groups
     finally:
         book.close()
         formulas.close()
@@ -463,6 +536,7 @@ def save_result(path, password, start, snapshot, inputs, amounts, target):
             sheet[f"{col}{row}"] = amount
         for j in (15, 16):
             sheet.cell(row, j + 1).value = Decimal(str(employee.values[j]))
+            sheet.cell(row, j + 1).number_format = "0.00"
         for j in range(22, 27):
             cell = sheet.cell(row, j + 1)
             cell.value = employee.values[j]
@@ -475,12 +549,17 @@ def save_result(path, password, start, snapshot, inputs, amounts, target):
             else None
         )
     blob = encode(book, password)
-    # Finish writing before replacing a previously confirmed workbook.
+    # Reserve a new name exclusively so a concurrent confirmation cannot overwrite it.
     with NamedTemporaryFile(dir=target.parent, suffix=".tmp", delete=False) as f:
         tmp = Path(f.name)
     try:
         tmp.write_bytes(blob)
-        tmp.replace(target)
+        target.touch(exist_ok=False)
+        try:
+            tmp.replace(target)
+        except OSError:
+            target.unlink(missing_ok=True)
+            raise
     finally:
         tmp.unlink(missing_ok=True)
     return {"path": str(target), "sha": digest(blob), "start": start}

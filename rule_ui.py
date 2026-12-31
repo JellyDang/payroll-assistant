@@ -20,6 +20,7 @@ class Rules(QWidget):
         self.grid.cellDoubleClicked.connect(lambda i, j: self.editor(i))
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
         layout.addWidget(
             box(
                 label("拆分规则", "heading"),
@@ -141,7 +142,7 @@ class Rules(QWidget):
                     cols = wb.parse_columns(keys.text())
                     test = when.text().strip().upper()
                     v = value.text().strip()
-                    samples = {"D": "华北中心", "E": "北京部门"}
+                    samples = {"A": "华东区", "D": "华北中心", "E": "北京部门"}
                     if whole.isChecked():
                         test = v = ""
                     if test and v:
@@ -299,7 +300,7 @@ class Rules(QWidget):
                 btn("新增执行方式", add, "", "plus"),
             ),
             label(
-                "各项必填。指定值用中英文逗号分隔，如 8,9 表示 8 或 9。拆分列可填多列（如 D, E）。按顺序匹配第一条，未匹配将停止。",
+                "指定值用中英文逗号分隔。仅有一条工号条件时，只拆指定工号。其他规则按顺序匹配第一条，未匹配将停止。拆分列可用明细范围外的原表列，如 A 列标签。",
                 "note",
                 True,
             ),
